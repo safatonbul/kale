@@ -1,0 +1,28 @@
+//! Kale satranç motoru.
+//!
+//! Modüller, alttan üste:
+//! - `types`:    renk, taş, kare
+//! - `bitboard`: 64 karelik tahtayı 64 bitlik sayıyla gösterme
+//! - `attacks`:  taşların saldırı tabloları (magic bitboard)
+//! - `zobrist`:  pozisyon parmak izi (hash)
+//! - `moves`:    hamle gösterimi ve hamle listesi
+//! - `board`:    tahta durumu, FEN, hamle yapma
+//! - `movegen`:  yasal hamle üretimi
+//! - `perft`:    hamle üretimi doğruluk testi
+
+pub mod attacks;
+pub mod bitboard;
+pub mod board;
+pub mod movegen;
+pub mod moves;
+pub mod perft;
+mod rng;
+pub mod types;
+pub mod zobrist;
+
+/// Tüm tabloları önceden hazırlar. Çağrılmasa da olur (ilk kullanımda
+/// hazırlanırlar), ama süre ölçümünden önce çağırmak ölçümü temiz tutar.
+pub fn init() {
+    attacks::init();
+    zobrist::keys();
+}

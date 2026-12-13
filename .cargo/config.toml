@@ -1,0 +1,5 @@
+# Bu bilgisayarın işlemcisine özel komutları (POPCNT, BMI2, AVX2...) kullan.
+# Bitboard işlemleri (bit sayma, en düşük biti bulma) tek komuta iner.
+# Not: Bu şekilde derlenen .exe başka/eski işlemcilerde çalışmayabilir.
+[build]
+rustflags = ["-C", "target-cpu=native"]

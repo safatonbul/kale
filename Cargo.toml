@@ -1,0 +1,18 @@
+[package]
+name = "kale"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+
+# Motoru oynatırken ve ölçerken kullanılan derleme: en yüksek optimizasyon.
+[profile.release]
+opt-level = 3
+lto = "fat"          # Tüm kodu tek parça gibi optimize et (daha hızlı, daha yavaş derleme)
+codegen-units = 1    # Derleyicinin daha iyi optimizasyon yapmasına izin ver
+panic = "abort"
+
+# Testler de optimize derlensin: perft testleri milyonlarca pozisyon gezer,
+# optimizasyonsuz derlemede dakikalar sürer.
+[profile.test]
+opt-level = 3

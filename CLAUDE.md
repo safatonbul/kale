@@ -1,0 +1,29 @@
+# Kale — satranç motoru
+
+Rust ile yazılan, alpha-beta araması + NNUE değerlendirmesi kullanacak satranç motoru.
+Hedef: 2900+ Elo (CCRL ölçeğinde), hiçbir insanın yenemeyeceği seviye.
+
+## Komutlar
+- `cargo build --release`: motoru derle (`target\release\kale.exe`)
+- `cargo test --release`: tüm testler (perft dahil, ~2 sn)
+- `cargo run --release -- perft <derinlik> [FEN]`: hamle sayımı + hız ölçümü
+
+Motoru ölçerken/oynatırken her zaman `--release` kullan; optimizasyonsuz derleme 10-50 kat yavaş.
+
+## Yapı (src/)
+`types` → `bitboard` → `attacks` (magic bitboard) → `zobrist` → `moves` → `board` (copy-make) → `movegen` (pseudo-legal + yasallık filtresi) → `perft`
+
+## Kurallar
+- **Hamle üretimine dokunan her değişiklikten sonra perft testleri geçmeli.** Tek bir sayı farkı = hata.
+- Motor gücünü etkileyen değişiklikler (arama, değerlendirme) ileride önceki sürüme karşı
+  maçla (SPRT) ölçülecek; "daha iyi göründü" yeterli değil.
+- Kod yorumları ve doc yorumları **Türkçe**; tanımlayıcılar (fonksiyon, tip adları) İngilizce.
+- Proje geliştiricisi öğrenme aşamasında: değişiklikleri kavramlarıyla birlikte açıkla.
+- `.cargo/config.toml` `target-cpu=native` kullanıyor: derlenen .exe bu makineye özel.
+
+## Yol haritası
+1. ✅ Tahta, hamle üretimi, perft
+2. Arama: alpha-beta, iterative deepening, transposition table, hamle sıralama, quiescence
+3. UCI protokolü (arayüzlere ve test araçlarına bağlanmak için)
+4. Test altyapısı: SPRT ile sürüm karşılaştırma
+5. Elle yazılmış değerlendirme → self-play veri üretimi → NNUE eğitimi → tekrar
