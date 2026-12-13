@@ -66,6 +66,8 @@ $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 $pgn = Join-Path $tools "games\sprt-$stamp-vs-$baseCommit.pgn"
 New-Item -ItemType Directory -Force (Split-Path $pgn) | Out-Null
 
+# fastchess, bulunduğu klasöre config.json yazar: depoyu kirletmesin diye tools'tan çalıştır.
+Set-Location $tools
 Write-Host "== SPRT: yeni vs $baseCommit | tc=$TC | elo0=$Elo0 elo1=$Elo1 | $Concurrency eşzamanlı oyun" -ForegroundColor Cyan
 & $fastchess `
     -engine cmd=$dev name=yeni `
