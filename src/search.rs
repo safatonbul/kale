@@ -203,6 +203,18 @@ impl<'a> Searcher<'a> {
         }
 
         let us = board.side_to_move();
+        // Pozisyonun "durağan" değerlendirmesi: hiç arama yapmadan ilk izlenim.
+        // Şah altındayken anlamsızdır (tehdit hemen çözülmeli).
+        let static_eval = if in_check { -INFINITY } else { evaluate(board) };
+
+        // Reverse futility pruning: Sığ derinlikte, ilk izlenimimiz beta'nın
+        // fazlasıyla üstündeyse (derinlik başına bir güvenlik payıyla), rakibin
+        // kalan birkaç hamlede bu farkı kapatması pek olası değil: aramadan dön.
+        if !pv_node && !in_check && ply > 0 && depth <= RFP_MAX_DEPTH && beta.abs() < MATE_BOUND {
+            if static_eval - RFP_MARGIN * depth >= beta {
+                return static_eval;
+            }
+        }
 
         // Null move budaması: "Hamle hakkımı rakibe bedavaya versem bile hâlâ
         // beta'nın üstünde miyim?" Pas geçip sığ bir arama yaparız. Rakip iki
@@ -215,7 +227,7 @@ impl<'a> Searcher<'a> {
             && ply > 0
             && depth >= 3
             && board.has_non_pawn_material(us)
-            && evaluate(board) >= beta
+            && static_eval >= beta
         {
             let reduction = 3 + depth / 4;
             let child = board.make_null_move();
@@ -515,6 +527,10 @@ fn move_order_score(board: &Board, mv: Move, tt_move: Move) -> i32 {
     }
     0
 }
+
+/// Reverse futility pruning en fazla bu derinlikte ve derinlik başına bu payla uygulanır.
+const RFP_MAX_DEPTH: i32 = 6;
+const RFP_MARGIN: i32 = 80;
 
 // Sessiz hamle sıralaması: taş almalardan (100_000+) ve vezir terfisinden
 // (90_000) sonra killer'lar, sonra history puanına göre diğerleri.
