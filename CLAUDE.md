@@ -7,11 +7,14 @@ Hedef: 2900+ Elo (CCRL ölçeğinde), hiçbir insanın yenemeyeceği seviye.
 - `cargo build --release`: motoru derle (`target\release\kale.exe`)
 - `cargo test --release`: tüm testler (perft dahil, ~2 sn)
 - `cargo run --release -- perft <derinlik> [FEN]`: hamle sayımı + hız ölçümü
+- `cargo run --release -- bench [derinlik]`: sabit pozisyon setinde arama; toplam düğüm sayısı aramanın imzasıdır
+- `target\release\kale.exe` argümansız: UCI modu (satranç arayüzleri böyle başlatır)
 
 Motoru ölçerken/oynatırken her zaman `--release` kullan; optimizasyonsuz derleme 10-50 kat yavaş.
 
 ## Yapı (src/)
 `types` → `bitboard` → `attacks` (magic bitboard) → `zobrist` → `moves` → `board` (copy-make) → `movegen` (pseudo-legal + yasallık filtresi) → `perft`
+→ `eval` (geçici: taş değerleri + kare tabloları) → `tt` → `search` (negamax/PVS, ID, quiescence) → `uci`
 
 ## Kurallar
 - **Hamle üretimine dokunan her değişiklikten sonra perft testleri geçmeli.** Tek bir sayı farkı = hata.
@@ -23,7 +26,8 @@ Motoru ölçerken/oynatırken her zaman `--release` kullan; optimizasyonsuz derl
 
 ## Yol haritası
 1. ✅ Tahta, hamle üretimi, perft
-2. Arama: alpha-beta, iterative deepening, transposition table, hamle sıralama, quiescence
-3. UCI protokolü (arayüzlere ve test araçlarına bağlanmak için)
-4. Test altyapısı: SPRT ile sürüm karşılaştırma
-5. Elle yazılmış değerlendirme → self-play veri üretimi → NNUE eğitimi → tekrar
+2. ✅ Temel arama: alpha-beta (PVS), iterative deepening, TT, MVV-LVA, quiescence
+3. ✅ UCI protokolü
+4. Test altyapısı: SPRT ile sürüm karşılaştırma (fastchess)
+5. Arama iyileştirmeleri, her biri SPRT ile ölçülerek: killer/history, null move, LMR, aspiration windows, futility...
+6. Elle yazılmış değerlendirme → self-play veri üretimi → NNUE eğitimi → tekrar
