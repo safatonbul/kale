@@ -23,8 +23,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const DEFAULT_HASH_MB: usize = 16;
-/// Arayüz ile motor arasındaki iletişim gecikmesi için ayrılan pay (ms).
-const MOVE_OVERHEAD_MS: u64 = 30;
+/// Arayüz ile motor arasındaki iletişim gecikmesi ve işletim sisteminin
+/// motoru geç çalıştırması için saatten ayrılan güvenlik payı (ms).
+const DEFAULT_MOVE_OVERHEAD_MS: u64 = 50;
 
 struct Engine {
     board: Board,
@@ -33,17 +34,25 @@ struct Engine {
     tt: Arc<Mutex<TranspositionTable>>,
     stop: Arc<AtomicBool>,
     search_thread: Option<JoinHandle<()>>,
+    move_overhead: u64,
+}
+
+impl Engine {
+    fn new(hash_mb: usize) -> Engine {
+        Engine {
+            board: Board::startpos(),
+            history: Vec::new(),
+            tt: Arc::new(Mutex::new(TranspositionTable::new(hash_mb))),
+            stop: Arc::new(AtomicBool::new(false)),
+            search_thread: None,
+            move_overhead: DEFAULT_MOVE_OVERHEAD_MS,
+        }
+    }
 }
 
 pub fn run() {
     crate::init();
-    let mut engine = Engine {
-        board: Board::startpos(),
-        history: Vec::new(),
-        tt: Arc::new(Mutex::new(TranspositionTable::new(DEFAULT_HASH_MB))),
-        stop: Arc::new(AtomicBool::new(false)),
-        search_thread: None,
-    };
+    let mut engine = Engine::new(DEFAULT_HASH_MB);
 
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -57,6 +66,7 @@ pub fn run() {
                 println!("id name Kale {}", env!("CARGO_PKG_VERSION"));
                 println!("id author Safa");
                 println!("option name Hash type spin default {DEFAULT_HASH_MB} min 1 max 8192");
+                println!("option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max 5000");
                 println!("uciok");
             }
             "isready" => println!("readyok"),
@@ -117,7 +127,7 @@ impl Engine {
 
     fn go(&mut self, args: &[&str]) {
         self.stop_search();
-        let limits = parse_go(args, self.board.side_to_move());
+        let limits = parse_go(args, self.board.side_to_move(), self.move_overhead);
         self.stop.store(false, Ordering::SeqCst);
 
         let board = self.board;
@@ -146,18 +156,26 @@ impl Engine {
         }
     }
 
-    /// "setoption name Hash value 64"
+    /// "setoption name Hash value 64", "setoption name Move Overhead value 100"
     fn set_option(&mut self, args: &[&str]) {
-        let name = args.iter().position(|&t| t == "name").and_then(|i| args.get(i + 1));
-        let value = args.iter().position(|&t| t == "value").and_then(|i| args.get(i + 1));
-        if let (Some(&"Hash"), Some(Ok(mb))) = (name, value.map(|v| v.parse::<usize>())) {
-            *self.tt.lock().unwrap() = TranspositionTable::new(mb.clamp(1, 8192));
+        // Seçenek adı birden fazla kelime olabilir: "name" ile "value" arasındaki her şey.
+        let Some(name_at) = args.iter().position(|&t| t == "name") else { return };
+        let value_at = args.iter().position(|&t| t == "value").unwrap_or(args.len());
+        let name = args[name_at + 1..value_at.max(name_at + 1)].join(" ");
+        let value = args.get(value_at + 1).and_then(|v| v.parse::<u64>().ok());
+
+        match (name.to_lowercase().as_str(), value) {
+            ("hash", Some(mb)) => {
+                *self.tt.lock().unwrap() = TranspositionTable::new((mb as usize).clamp(1, 8192));
+            }
+            ("move overhead", Some(ms)) => self.move_overhead = ms.min(5000),
+            _ => println!("info string Bilinmeyen seçenek: {name}"),
         }
     }
 }
 
 /// "go" parametrelerinden arama sınırlarını hesaplar (zaman yönetimi).
-fn parse_go(args: &[&str], side: Color) -> Limits {
+fn parse_go(args: &[&str], side: Color, move_overhead: u64) -> Limits {
     let mut limits = Limits::default();
     let mut time = None;
     let mut increment = 0u64;
@@ -183,17 +201,19 @@ fn parse_go(args: &[&str], side: Color) -> Limits {
     }
 
     if let Some(ms) = move_time {
-        let t = Duration::from_millis(ms.saturating_sub(MOVE_OVERHEAD_MS).max(1));
+        let t = Duration::from_millis(ms.saturating_sub(move_overhead).max(1));
         limits.soft_time = Some(t);
         limits.hard_time = Some(t);
     } else if let Some(ms) = time {
         // Basit zaman yönetimi: kalan süreyi kalan hamle sayısına (bilinmiyorsa
-        // ~25 varsay) böl, artırımın çoğunu da ekle. Bu "hedef" süre (soft).
-        // Zor pozisyonda biraz aşılabilir, ama asla "hard" sınırı aşılmaz.
-        let available = ms.saturating_sub(MOVE_OVERHEAD_MS).max(1);
+        // ~25 varsay) böl, artırımın yarısını ekle. Bu "hedef" süre (soft).
+        // Artırımın tamamını harcamamak saatte yedek süre biriktirir.
+        // Zor pozisyonda hedef aşılabilir, ama asla "hard" sınırı aşılmaz;
+        // o da kalan sürenin yarısını geçmez.
+        let available = ms.saturating_sub(move_overhead).max(1);
         let moves_left = moves_to_go.unwrap_or(25).clamp(1, 50);
-        let hard = (available * 3 / 4).max(1);
-        let soft = (available / moves_left + increment * 3 / 4).min(hard);
+        let hard = (available / 2).max(1);
+        let soft = (available / moves_left + increment / 2).min(hard);
         limits.soft_time = Some(Duration::from_millis(soft));
         limits.hard_time = Some(Duration::from_millis((soft * 3).min(hard)));
     }
@@ -206,27 +226,35 @@ mod tests {
 
     #[test]
     fn time_limits_stay_within_clock() {
-        let limits = parse_go(&["wtime", "10000", "btime", "10000", "winc", "100"], Color::White);
+        let limits = parse_go(&["wtime", "10000", "btime", "10000", "winc", "100"], Color::White, 50);
         let hard = limits.hard_time.unwrap().as_millis();
         let soft = limits.soft_time.unwrap().as_millis();
         assert!(soft <= hard && hard < 10_000);
     }
 
     #[test]
+    fn low_clock_leaves_safety_margin() {
+        // Saatte 150 ms kaldıysa bile düşünme sınırı saati tüketmemeli.
+        let limits = parse_go(&["wtime", "150", "btime", "150", "winc", "80"], Color::White, 50);
+        assert!(limits.hard_time.unwrap().as_millis() <= 50);
+    }
+
+    #[test]
     fn negative_time_does_not_mean_infinite() {
-        let limits = parse_go(&["wtime", "-50", "btime", "1000"], Color::White);
+        let limits = parse_go(&["wtime", "-50", "btime", "1000"], Color::White, 50);
         assert!(limits.hard_time.is_some());
     }
 
     #[test]
+    fn multi_word_option_names() {
+        let mut engine = Engine::new(1);
+        engine.set_option(&["name", "Move", "Overhead", "value", "120"]);
+        assert_eq!(engine.move_overhead, 120);
+    }
+
+    #[test]
     fn position_with_moves() {
-        let mut engine = Engine {
-            board: Board::startpos(),
-            history: Vec::new(),
-            tt: Arc::new(Mutex::new(TranspositionTable::new(1))),
-            stop: Arc::new(AtomicBool::new(false)),
-            search_thread: None,
-        };
+        let mut engine = Engine::new(1);
         engine.set_position(&["startpos", "moves", "e2e4", "e7e5", "g1f3"]).unwrap();
         assert_eq!(engine.board.to_fen(), "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2");
         assert_eq!(engine.history.len(), 3);
