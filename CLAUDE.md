@@ -28,6 +28,11 @@ Motoru ölçerken/oynatırken her zaman `--release` kullan; optimizasyonsuz derl
 1. ✅ Tahta, hamle üretimi, perft
 2. ✅ Temel arama: alpha-beta (PVS), iterative deepening, TT, MVV-LVA, quiescence
 3. ✅ UCI protokolü
-4. Test altyapısı: SPRT ile sürüm karşılaştırma (fastchess)
-5. Arama iyileştirmeleri, her biri SPRT ile ölçülerek: killer/history, null move, LMR, aspiration windows, futility...
+4. ✅ Test altyapısı: `scripts\sprt.ps1` (sürüm vs sürüm), `scripts\gauntlet.ps1` (gücü sınırlı Stockfish'e karşı mutlak Elo)
+5. Arama iyileştirmeleri, her biri SPRT ile ölçülerek:
+   ✅ killer/history (+59), ✅ null move (+106), ✅ LMR (+76) — sırada: aspiration windows, RFP, futility, SEE...
+   Ölçüm (459a71a, 10+0.1, 600 oyun): SF-2200'e karşı %55 → ~2200 Elo
+
+Çalıştırma: `powershell -ExecutionPolicy Bypass -File scripts\sprt.ps1 -Base HEAD`
+Testler sırayla çalışmalı (aynı anda iki maç = bozuk sonuç). Commit mesajına bench düğüm sayısı ve SPRT sonucu yazılır.
 6. Elle yazılmış değerlendirme → self-play veri üretimi → NNUE eğitimi → tekrar
