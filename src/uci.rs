@@ -1,0 +1,235 @@
+//! UCI (Universal Chess Interface): satranç arayüzlerinin motorlarla konuştuğu
+//! metin protokolü. Arayüz (Arena, Cute Chess, En Croissant...) motoru başlatır,
+//! standart girdiye komut yazar, motor da standart çıktıya cevap verir:
+//!
+//! ```text
+//! arayüz → uci                         motor → id name Kale ... uciok
+//! arayüz → position startpos moves e2e4
+//! arayüz → go wtime 60000 btime 60000  motor → info depth 1 ... / bestmove e7e5
+//! ```
+//!
+//! Arama ayrı bir iş parçacığında (thread) çalışır ki motor düşünürken de
+//! "stop" gibi komutları dinleyebilsin.
+
+use crate::board::Board;
+use crate::movegen::parse_move;
+use crate::search::{Limits, MAX_PLY, Searcher};
+use crate::tt::TranspositionTable;
+use crate::types::Color;
+use std::io::{self, BufRead};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const DEFAULT_HASH_MB: usize = 16;
+/// Arayüz ile motor arasındaki iletişim gecikmesi için ayrılan pay (ms).
+const MOVE_OVERHEAD_MS: u64 = 30;
+
+struct Engine {
+    board: Board,
+    /// Oyunda şimdiye kadar geçilen pozisyonlar (tekrar kuralı için).
+    history: Vec<u64>,
+    tt: Arc<Mutex<TranspositionTable>>,
+    stop: Arc<AtomicBool>,
+    search_thread: Option<JoinHandle<()>>,
+}
+
+pub fn run() {
+    crate::init();
+    let mut engine = Engine {
+        board: Board::startpos(),
+        history: Vec::new(),
+        tt: Arc::new(Mutex::new(TranspositionTable::new(DEFAULT_HASH_MB))),
+        stop: Arc::new(AtomicBool::new(false)),
+        search_thread: None,
+    };
+
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        // Bazı programlar metnin başına görünmez bir BOM karakteri ekler.
+        let line = line.trim_start_matches('\u{feff}');
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some((&command, args)) = tokens.split_first() else { continue };
+
+        match command {
+            "uci" => {
+                println!("id name Kale {}", env!("CARGO_PKG_VERSION"));
+                println!("id author Safa");
+                println!("option name Hash type spin default {DEFAULT_HASH_MB} min 1 max 8192");
+                println!("uciok");
+            }
+            "isready" => println!("readyok"),
+            "ucinewgame" => {
+                engine.stop_search();
+                engine.tt.lock().unwrap().clear();
+            }
+            "position" => {
+                engine.stop_search();
+                if let Err(e) = engine.set_position(args) {
+                    println!("info string Hata: {e}");
+                }
+            }
+            "go" => engine.go(args),
+            "stop" => engine.stop_search(),
+            "setoption" => {
+                engine.stop_search();
+                engine.set_option(args);
+            }
+            // Hata ayıklama için: tahtayı göster.
+            "d" => println!("{}", engine.board),
+            "quit" => {
+                engine.stop_search();
+                return;
+            }
+            _ => println!("info string Bilinmeyen komut: {command}"),
+        }
+    }
+    // Girdi bitti ama "quit" gelmedi (ör. komutlar bir dosyadan okundu):
+    // süren aramayı kesmeden bitmesini bekle.
+    if let Some(thread) = engine.search_thread.take() {
+        let _ = thread.join();
+    }
+}
+
+impl Engine {
+    /// "position startpos moves e2e4 e7e5" ya da "position fen <FEN> moves ..."
+    fn set_position(&mut self, args: &[&str]) -> Result<(), String> {
+        let (spec, moves) = match args.iter().position(|&t| t == "moves") {
+            Some(i) => (&args[..i], &args[i + 1..]),
+            None => (args, &[][..]),
+        };
+        let mut board = match spec.first() {
+            Some(&"startpos") => Board::startpos(),
+            Some(&"fen") => Board::from_fen(&spec[1..].join(" "))?,
+            _ => return Err("'startpos' ya da 'fen' bekleniyordu".to_string()),
+        };
+        let mut history = Vec::with_capacity(moves.len());
+        for text in moves {
+            let mv = parse_move(&board, text).ok_or_else(|| format!("geçersiz hamle: {text}"))?;
+            history.push(board.hash());
+            board = board.make_move(mv);
+        }
+        self.board = board;
+        self.history = history;
+        Ok(())
+    }
+
+    fn go(&mut self, args: &[&str]) {
+        self.stop_search();
+        let limits = parse_go(args, self.board.side_to_move());
+        self.stop.store(false, Ordering::SeqCst);
+
+        let board = self.board;
+        let history = self.history.clone();
+        let tt = Arc::clone(&self.tt);
+        let stop = Arc::clone(&self.stop);
+
+        // Derin özyineleme için geniş yığın (stack) alanı.
+        let thread = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let mut tt = tt.lock().unwrap();
+                let mut searcher = Searcher::new(&mut tt, &stop, limits, history);
+                let result = searcher.search(&board);
+                println!("bestmove {}", result.best_move);
+            })
+            .expect("arama iş parçacığı başlatılamadı");
+        self.search_thread = Some(thread);
+    }
+
+    /// Süren arama varsa durdur ve bitmesini bekle.
+    fn stop_search(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.search_thread.take() {
+            let _ = thread.join();
+        }
+    }
+
+    /// "setoption name Hash value 64"
+    fn set_option(&mut self, args: &[&str]) {
+        let name = args.iter().position(|&t| t == "name").and_then(|i| args.get(i + 1));
+        let value = args.iter().position(|&t| t == "value").and_then(|i| args.get(i + 1));
+        if let (Some(&"Hash"), Some(Ok(mb))) = (name, value.map(|v| v.parse::<usize>())) {
+            *self.tt.lock().unwrap() = TranspositionTable::new(mb.clamp(1, 8192));
+        }
+    }
+}
+
+/// "go" parametrelerinden arama sınırlarını hesaplar (zaman yönetimi).
+fn parse_go(args: &[&str], side: Color) -> Limits {
+    let mut limits = Limits::default();
+    let mut time = None;
+    let mut increment = 0u64;
+    let mut moves_to_go = None;
+    let mut move_time = None;
+
+    // Bazı arayüzler süre bitince negatif değer gönderir; sıfıra çekiyoruz.
+    let value = |i: usize| args.get(i + 1).and_then(|v| v.parse::<i64>().ok()).map(|v| v.max(0) as u64);
+
+    for (i, &token) in args.iter().enumerate() {
+        match (token, side) {
+            ("wtime", Color::White) | ("btime", Color::Black) => time = value(i),
+            ("winc", Color::White) | ("binc", Color::Black) => increment = value(i).unwrap_or(0),
+            ("movestogo", _) => moves_to_go = value(i),
+            ("movetime", _) => move_time = value(i),
+            ("depth", _) => {
+                if let Some(d) = value(i) {
+                    limits.depth = (d as u32).clamp(1, MAX_PLY as u32 - 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(ms) = move_time {
+        let t = Duration::from_millis(ms.saturating_sub(MOVE_OVERHEAD_MS).max(1));
+        limits.soft_time = Some(t);
+        limits.hard_time = Some(t);
+    } else if let Some(ms) = time {
+        // Basit zaman yönetimi: kalan süreyi kalan hamle sayısına (bilinmiyorsa
+        // ~25 varsay) böl, artırımın çoğunu da ekle. Bu "hedef" süre (soft).
+        // Zor pozisyonda biraz aşılabilir, ama asla "hard" sınırı aşılmaz.
+        let available = ms.saturating_sub(MOVE_OVERHEAD_MS).max(1);
+        let moves_left = moves_to_go.unwrap_or(25).clamp(1, 50);
+        let hard = (available * 3 / 4).max(1);
+        let soft = (available / moves_left + increment * 3 / 4).min(hard);
+        limits.soft_time = Some(Duration::from_millis(soft));
+        limits.hard_time = Some(Duration::from_millis((soft * 3).min(hard)));
+    }
+    limits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn time_limits_stay_within_clock() {
+        let limits = parse_go(&["wtime", "10000", "btime", "10000", "winc", "100"], Color::White);
+        let hard = limits.hard_time.unwrap().as_millis();
+        let soft = limits.soft_time.unwrap().as_millis();
+        assert!(soft <= hard && hard < 10_000);
+    }
+
+    #[test]
+    fn negative_time_does_not_mean_infinite() {
+        let limits = parse_go(&["wtime", "-50", "btime", "1000"], Color::White);
+        assert!(limits.hard_time.is_some());
+    }
+
+    #[test]
+    fn position_with_moves() {
+        let mut engine = Engine {
+            board: Board::startpos(),
+            history: Vec::new(),
+            tt: Arc::new(Mutex::new(TranspositionTable::new(1))),
+            stop: Arc::new(AtomicBool::new(false)),
+            search_thread: None,
+        };
+        engine.set_position(&["startpos", "moves", "e2e4", "e7e5", "g1f3"]).unwrap();
+        assert_eq!(engine.board.to_fen(), "rnbqkbnr/pppp1ppp/8/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R b KQkq - 1 2");
+        assert_eq!(engine.history.len(), 3);
+        assert!(engine.set_position(&["startpos", "moves", "e2e5"]).is_err());
+    }
+}

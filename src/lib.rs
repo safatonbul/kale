@@ -9,15 +9,23 @@
 //! - `board`:    tahta durumu, FEN, hamle yapma
 //! - `movegen`:  yasal hamle üretimi
 //! - `perft`:    hamle üretimi doğruluk testi
+//! - `eval`:     pozisyon değerlendirmesi
+//! - `tt`:       transposition table (aramanın hafızası)
+//! - `search`:   alpha-beta araması
+//! - `uci`:      satranç arayüzleriyle konuşma protokolü
 
 pub mod attacks;
 pub mod bitboard;
 pub mod board;
+pub mod eval;
 pub mod movegen;
 pub mod moves;
 pub mod perft;
 mod rng;
+pub mod search;
+pub mod tt;
 pub mod types;
+pub mod uci;
 pub mod zobrist;
 
 /// Tüm tabloları önceden hazırlar. Çağrılmasa da olur (ilk kullanımda

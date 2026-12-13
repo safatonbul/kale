@@ -1,0 +1,521 @@
+//! Arama: motorun "düşünen" kısmı.
+//!
+//! Temel fikir (negamax): Bir pozisyonun değeri, rakibin o pozisyondan
+//! sonraki en iyi cevabının değerinin eksisidir. "Benim için iyi olan rakip
+//! için kötüdür." Bu sayede beyaz ve siyah için ayrı kod yazmaya gerek kalmaz.
+//!
+//! Alpha-beta budaması: Her düğümde iki sınır taşınır:
+//! - alpha: Bizim garanti ettiğimiz en iyi puan (daha kötüsüyle ilgilenmeyiz).
+//! - beta:  Rakibin bize izin vereceği en yüksek puan. Bir hamle beta'yı
+//!          geçerse rakip bu pozisyona hiç gelmez (daha önce başka yolu seçer),
+//!          kalan hamlelere bakmaya gerek yoktur: dal budanır.
+//!
+//! Üstüne eklenenler:
+//! - Iterative deepening: önce 1, sonra 2, 3... hamle derinlikte ara. Süre
+//!   bitince son tamamlanan derinliğin sonucunu kullan. Önceki derinliğin
+//!   bulduğu en iyi hamle, sonraki derinlikte ilk denenir (çok budama sağlar).
+//! - Quiescence search: derinlik bitince hemen değerlendirme yapma; önce taş
+//!   alışverişleri bitsin. Yoksa motor "vezir aldım!" der ama ertesi hamlede
+//!   vezirini kaybettiğini göremez (ufuk etkisi).
+//! - Transposition table: bkz. `tt.rs`.
+//! - PVS: ilk (muhtemelen en iyi) hamleyi tam pencereyle, diğerlerini "bundan
+//!   daha iyi değil, değil mi?" diye ucuz bir dar pencereyle ara.
+
+use crate::board::Board;
+use crate::eval::{evaluate, PIECE_VALUES};
+use crate::movegen::{generate_pseudo_legal, legal_moves};
+use crate::moves::{Move, MoveList};
+use crate::tt::{Bound, TranspositionTable};
+use crate::types::PieceType;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+pub const INFINITY: i32 = 32_000;
+/// Mat puanı. Gerçek puan `MATE - ply`: daha yakın mat daha yüksek puan alır,
+/// böylece motor matı uzatmak yerine en kısa yoldan yapar.
+pub const MATE: i32 = 31_000;
+pub const MAX_PLY: usize = 128;
+/// Mutlak değeri bunun üstündeki puanlar "mat" demektir.
+const MATE_BOUND: i32 = MATE - MAX_PLY as i32;
+
+/// Aramanın ne zaman duracağı.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub depth: u32,
+    /// Bu süre dolduysa yeni bir derinliğe başlama.
+    pub soft_time: Option<Duration>,
+    /// Bu süre dolunca aramayı hemen kes.
+    pub hard_time: Option<Duration>,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits { depth: MAX_PLY as u32 - 1, soft_time: None, hard_time: None }
+    }
+}
+
+pub struct SearchResult {
+    pub best_move: Move,
+    pub score: i32,
+    pub depth: u32,
+    pub nodes: u64,
+    /// Ana varyant: motorun beklediği en iyi hamle dizisi.
+    pub pv: Vec<Move>,
+}
+
+pub struct Searcher<'a> {
+    tt: &'a mut TranspositionTable,
+    /// Dışarıdan (UCI "stop" komutuyla) aramayı durdurmak için.
+    stop: &'a AtomicBool,
+    limits: Limits,
+    start: Instant,
+    nodes: u64,
+    seldepth: usize,
+    root_depth: u32,
+    stopped: bool,
+    /// Oyunda ve arama yolunda geçilen pozisyonların parmak izleri (tekrar tespiti için).
+    history: Vec<u64>,
+    /// Üçgen PV tablosu: pv[ply] o derinlikten başlayan en iyi hamle dizisi.
+    pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
+    pv_len: [usize; MAX_PLY],
+    /// UCI "info" satırlarını yazdır.
+    pub print_info: bool,
+}
+
+impl<'a> Searcher<'a> {
+    pub fn new(
+        tt: &'a mut TranspositionTable,
+        stop: &'a AtomicBool,
+        limits: Limits,
+        game_history: Vec<u64>,
+    ) -> Searcher<'a> {
+        Searcher {
+            tt,
+            stop,
+            limits,
+            start: Instant::now(),
+            nodes: 0,
+            seldepth: 0,
+            root_depth: 0,
+            stopped: false,
+            history: game_history,
+            pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
+            pv_len: [0; MAX_PLY],
+            print_info: true,
+        }
+    }
+
+    /// Iterative deepening: derinliği birer birer artırarak ara.
+    pub fn search(&mut self, board: &Board) -> SearchResult {
+        self.start = Instant::now();
+        let mut result = SearchResult { best_move: Move::NULL, score: 0, depth: 0, nodes: 0, pv: Vec::new() };
+
+        for depth in 1..=self.limits.depth.max(1) {
+            self.root_depth = depth;
+            self.seldepth = 0;
+            let score = self.negamax(board, depth as i32, -INFINITY, INFINITY, 0);
+
+            // Yarıda kesilen derinliğin sonucu güvenilmez: bir öncekini kullan.
+            if self.stopped {
+                break;
+            }
+
+            result.pv = self.pv[0][..self.pv_len[0]].to_vec();
+            result.best_move = result.pv.first().copied().unwrap_or(Move::NULL);
+            result.score = score;
+            result.depth = depth;
+            if self.print_info {
+                self.print_info_line(&result);
+            }
+
+            if result.best_move == Move::NULL {
+                break; // Yasal hamle yok (mat ya da pat).
+            }
+            if self.limits.soft_time.is_some_and(|soft| self.start.elapsed() >= soft) {
+                break;
+            }
+        }
+
+        // Güvenlik: bir sebeple hamle bulunamadıysa ilk yasal hamleyi ver.
+        if result.best_move == Move::NULL {
+            result.best_move = legal_moves(board).first().copied().unwrap_or(Move::NULL);
+        }
+        result.nodes = self.nodes;
+        result
+    }
+
+    fn negamax(&mut self, board: &Board, mut depth: i32, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+        self.pv_len[ply] = ply;
+        if self.should_stop() {
+            return 0;
+        }
+
+        // Şah çekilen tarafa bir hamle fazla düşünme payı ver: şah tehditleri
+        // genelde kritik ve kısa sürer (check extension).
+        let in_check = board.in_check();
+        if in_check {
+            depth += 1;
+        }
+        if depth <= 0 {
+            return self.quiescence(board, alpha, beta, ply);
+        }
+
+        self.nodes += 1;
+        self.seldepth = self.seldepth.max(ply);
+        let pv_node = beta - alpha > 1;
+
+        if ply > 0 {
+            if self.is_draw(board) {
+                return 0;
+            }
+            if ply >= MAX_PLY - 1 {
+                return evaluate(board);
+            }
+        }
+
+        // Hafızaya bak: bu pozisyonu yeterli derinlikte daha önce aradık mı?
+        let hash = board.hash();
+        let mut tt_move = Move::NULL;
+        if let Some(entry) = self.tt.probe(hash) {
+            tt_move = entry.best_move;
+            // PV düğümlerinde kesme yapmayız ki ana varyant eksiksiz kalsın.
+            if !pv_node && entry.depth as i32 >= depth {
+                let score = score_from_tt(entry.score as i32, ply);
+                let usable = match entry.bound {
+                    Bound::Exact => true,
+                    Bound::Lower => score >= beta,
+                    Bound::Upper => score <= alpha,
+                    Bound::None => false,
+                };
+                if usable {
+                    return score;
+                }
+            }
+        }
+
+        let mut moves = MoveList::new();
+        generate_pseudo_legal(board, &mut moves);
+        let mut scores = [0i32; 256];
+        for (i, &mv) in moves.iter().enumerate() {
+            scores[i] = move_order_score(board, mv, tt_move);
+        }
+
+        let us = board.side_to_move();
+        let original_alpha = alpha;
+        let mut best_score = -INFINITY;
+        let mut best_move = Move::NULL;
+        let mut legal = 0;
+
+        self.history.push(hash);
+        for i in 0..moves.len() {
+            pick_next(&mut moves, &mut scores, i);
+            let mv = moves[i];
+            let child = board.make_move(mv);
+            // Sözde yasal hamle şahımızı açıkta bırakıyorsa atla.
+            if child.is_attacked(child.king_square(us), !us) {
+                continue;
+            }
+            legal += 1;
+
+            let score = if legal == 1 {
+                -self.negamax(&child, depth - 1, -beta, -alpha, ply + 1)
+            } else {
+                // PVS: önce dar pencereyle "alpha'dan iyi mi?" diye sor (ucuz).
+                let score = -self.negamax(&child, depth - 1, -alpha - 1, -alpha, ply + 1);
+                // Evet çıktıysa gerçek puanı öğrenmek için tam pencereyle tekrar ara.
+                if score > alpha && score < beta {
+                    -self.negamax(&child, depth - 1, -beta, -alpha, ply + 1)
+                } else {
+                    score
+                }
+            };
+
+            if self.stopped {
+                self.history.pop();
+                return 0;
+            }
+
+            if score > best_score {
+                best_score = score;
+                best_move = mv;
+                if score > alpha {
+                    alpha = score;
+                    self.update_pv(ply, mv);
+                    if alpha >= beta {
+                        break; // Beta budaması: rakip bu dala girmez.
+                    }
+                }
+            }
+        }
+        self.history.pop();
+
+        if legal == 0 {
+            // Hamle yok: şah altındaysak mat, değilsek pat (berabere).
+            return if in_check { -MATE + ply as i32 } else { 0 };
+        }
+
+        let bound = if best_score >= beta {
+            Bound::Lower
+        } else if best_score > original_alpha {
+            Bound::Exact
+        } else {
+            Bound::Upper
+        };
+        // Hiçbir hamle alpha'yı geçemediyse "en iyi hamle" anlamsızdır, saklama.
+        let stored_move = if bound == Bound::Upper { Move::NULL } else { best_move };
+        self.tt.store(hash, depth, score_to_tt(best_score, ply), bound, stored_move);
+
+        best_score
+    }
+
+    /// Sakin bir pozisyona ulaşana kadar sadece taş alma hamlelerini ara.
+    fn quiescence(&mut self, board: &Board, mut alpha: i32, beta: i32, ply: usize) -> i32 {
+        self.pv_len[ply] = ply;
+        if self.should_stop() {
+            return 0;
+        }
+        self.nodes += 1;
+        self.seldepth = self.seldepth.max(ply);
+        if ply >= MAX_PLY - 1 {
+            return evaluate(board);
+        }
+
+        // Şah altındayken "hiçbir şey yapmama" seçeneği yoktur: tüm kaçışlara bak.
+        let in_check = board.in_check();
+        let mut best_score = -INFINITY;
+        if !in_check {
+            // "Stand pat": taş almak zorunda değiliz, mevcut durum zaten yeterince
+            // iyiyse burada durabiliriz.
+            let stand_pat = evaluate(board);
+            if stand_pat >= beta {
+                return stand_pat;
+            }
+            alpha = alpha.max(stand_pat);
+            best_score = stand_pat;
+        }
+
+        let mut moves = MoveList::new();
+        generate_pseudo_legal(board, &mut moves);
+        let mut scores = [0i32; 256];
+        for (i, &mv) in moves.iter().enumerate() {
+            scores[i] = move_order_score(board, mv, Move::NULL);
+        }
+
+        let us = board.side_to_move();
+        let mut legal = 0;
+        for i in 0..moves.len() {
+            pick_next(&mut moves, &mut scores, i);
+            // Sıralama sayesinde taş almalar önde; sessiz hamlelere gelince dur.
+            if !in_check && scores[i] <= 0 {
+                break;
+            }
+            let mv = moves[i];
+            let child = board.make_move(mv);
+            if child.is_attacked(child.king_square(us), !us) {
+                continue;
+            }
+            legal += 1;
+
+            let score = -self.quiescence(&child, -beta, -alpha, ply + 1);
+            if self.stopped {
+                return 0;
+            }
+            if score > best_score {
+                best_score = score;
+                if score > alpha {
+                    alpha = score;
+                    if alpha >= beta {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if in_check && legal == 0 {
+            return -MATE + ply as i32;
+        }
+        best_score
+    }
+
+    /// 50 hamle kuralı, tekrar veya mat için yetersiz taş.
+    fn is_draw(&self, board: &Board) -> bool {
+        if board.halfmove_clock() >= 100 {
+            return true;
+        }
+        // Son piyon hamlesi/taş alımından sonraki pozisyonlara bakmak yeter
+        // (ondan öncekiler zaten bir daha tekrarlanamaz). Sıra aynı tarafta
+        // olmalı, bu yüzden ikişer ikişer geri gideriz.
+        let n = self.history.len();
+        let window = (board.halfmove_clock() as usize).min(n);
+        let repeated = self.history[n - window..].iter().rev().skip(1).step_by(2).any(|&h| h == board.hash());
+        repeated || insufficient_material(board)
+    }
+
+    fn update_pv(&mut self, ply: usize, mv: Move) {
+        let child_len = self.pv_len[ply + 1];
+        self.pv[ply][ply] = mv;
+        let (head, tail) = self.pv.split_at_mut(ply + 1);
+        head[ply][ply + 1..child_len].copy_from_slice(&tail[0][ply + 1..child_len]);
+        self.pv_len[ply] = child_len.max(ply + 1);
+    }
+
+    /// Süre doldu mu ya da dışarıdan "dur" dendi mi? Her düğümde saate bakmak
+    /// pahalı olduğu için 2048 düğümde bir kontrol edilir. İlk derinlik her
+    /// zaman tamamlanır ki elimizde mutlaka bir hamle olsun.
+    #[inline]
+    fn should_stop(&mut self) -> bool {
+        if !self.stopped && self.root_depth > 1 && self.nodes & 2047 == 0 {
+            let out_of_time = self.limits.hard_time.is_some_and(|hard| self.start.elapsed() >= hard);
+            if out_of_time || self.stop.load(Ordering::Relaxed) {
+                self.stopped = true;
+            }
+        }
+        self.stopped
+    }
+
+    fn print_info_line(&self, result: &SearchResult) {
+        let millis = self.start.elapsed().as_millis().max(1) as u64;
+        let pv: Vec<String> = result.pv.iter().map(Move::to_string).collect();
+        println!(
+            "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} time {} pv {}",
+            result.depth,
+            self.seldepth,
+            uci_score(result.score),
+            self.nodes,
+            self.nodes * 1000 / millis,
+            self.tt.hashfull(),
+            millis,
+            pv.join(" ")
+        );
+    }
+}
+
+/// UCI puan formatı: "cp 35" (santipiyon) ya da "mate 3" (3 hamlede mat ediyoruz),
+/// "mate -2" (2 hamlede mat oluyoruz).
+pub fn uci_score(score: i32) -> String {
+    if score >= MATE_BOUND {
+        format!("mate {}", (MATE - score + 1) / 2)
+    } else if score <= -MATE_BOUND {
+        format!("mate {}", -(MATE + score) / 2)
+    } else {
+        format!("cp {score}")
+    }
+}
+
+/// Hamle sıralama puanı: yüksek puanlı hamle önce denenir.
+/// 1. TT'deki en iyi hamle
+/// 2. Taş almalar, MVV-LVA ile: değerli taşı (Most Valuable Victim) değersiz
+///    taşla (Least Valuable Attacker) almak önce. Piyonla vezir almak en başta.
+/// 3. Vezire terfi
+/// 4. Diğerleri
+fn move_order_score(board: &Board, mv: Move, tt_move: Move) -> i32 {
+    if mv == tt_move {
+        return 1_000_000;
+    }
+    if mv.is_capture() {
+        let victim = if mv.flag() == Move::EP_CAPTURE {
+            PieceType::Pawn
+        } else {
+            board.piece_at(mv.to()).map_or(PieceType::Pawn, |p| p.kind)
+        };
+        let attacker = board.piece_at(mv.from()).map_or(PieceType::Pawn, |p| p.kind);
+        return 100_000 + PIECE_VALUES[victim.index()] * 10 - PIECE_VALUES[attacker.index()];
+    }
+    if mv.promotion() == Some(PieceType::Queen) {
+        return 90_000;
+    }
+    0
+}
+
+/// Kalan hamleler içinden en yüksek puanlıyı `start` konumuna getirir.
+/// Hepsini baştan sıralamak yerine: beta budaması olursa geri kalanı hiç
+/// sıralamamış oluruz.
+#[inline]
+fn pick_next(moves: &mut MoveList, scores: &mut [i32; 256], start: usize) {
+    let mut best = start;
+    for j in start + 1..moves.len() {
+        if scores[j] > scores[best] {
+            best = j;
+        }
+    }
+    moves.swap(start, best);
+    scores.swap(start, best);
+}
+
+/// Mat puanları köke uzaklığa göredir. TT'ye kaydederken "bu düğümden matın
+/// uzaklığı"na çeviririz, çünkü aynı pozisyon başka bir derinlikte de görülebilir.
+fn score_to_tt(score: i32, ply: usize) -> i32 {
+    if score >= MATE_BOUND {
+        score + ply as i32
+    } else if score <= -MATE_BOUND {
+        score - ply as i32
+    } else {
+        score
+    }
+}
+
+fn score_from_tt(score: i32, ply: usize) -> i32 {
+    if score >= MATE_BOUND {
+        score - ply as i32
+    } else if score <= -MATE_BOUND {
+        score + ply as i32
+    } else {
+        score
+    }
+}
+
+/// Hiçbir tarafın mat edemeyeceği durumlar: şah-şah, şah+at-şah, şah+fil-şah.
+fn insufficient_material(board: &Board) -> bool {
+    let heavy = board.pieces(PieceType::Pawn) | board.pieces(PieceType::Rook) | board.pieces(PieceType::Queen);
+    let minors = board.pieces(PieceType::Knight) | board.pieces(PieceType::Bishop);
+    heavy.is_empty() && minors.count() <= 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn search_fen(fen: &str, depth: u32) -> SearchResult {
+        let board = Board::from_fen(fen).unwrap();
+        let mut tt = TranspositionTable::new(16);
+        let stop = AtomicBool::new(false);
+        let limits = Limits { depth, ..Limits::default() };
+        let mut searcher = Searcher::new(&mut tt, &stop, limits, Vec::new());
+        searcher.print_info = false;
+        searcher.search(&board)
+    }
+
+    #[test]
+    fn finds_back_rank_mate_in_one() {
+        let result = search_fen("6k1/5ppp/8/8/8/8/8/R5K1 w - - 0 1", 3);
+        assert_eq!(result.best_move.to_string(), "a1a8");
+        assert_eq!(uci_score(result.score), "mate 1");
+    }
+
+    #[test]
+    fn finds_scholars_mate() {
+        let result = search_fen("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4", 3);
+        assert_eq!(result.best_move.to_string(), "h5f7");
+    }
+
+    #[test]
+    fn finds_mate_in_two() {
+        // İki kaleyle merdiven matı: 1.Rb7 (şahı 8. sıraya hapseder) Kg8 2.Ra8#
+        let result = search_fen("7k/8/8/8/8/8/R7/1R4K1 w - - 0 1", 5);
+        assert_eq!(uci_score(result.score), "mate 2");
+    }
+
+    #[test]
+    fn wins_hanging_queen() {
+        let result = search_fen("4k3/8/8/3q4/8/8/8/3QK3 w - - 0 1", 4);
+        assert_eq!(result.best_move.to_string(), "d1d5");
+    }
+
+    #[test]
+    fn stalemate_and_checkmate_have_no_move() {
+        // Pat: siyahın hamlesi yok ama şah altında değil.
+        let result = search_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", 3);
+        assert_eq!(result.best_move, Move::NULL);
+        assert_eq!(result.score, 0);
+    }
+}
