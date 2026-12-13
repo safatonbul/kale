@@ -346,6 +346,27 @@ impl Board {
         b
     }
 
+    /// "Pas": sırayı hiçbir taş oynatmadan rakibe ver. Satrançta kural dışıdır;
+    /// sadece aramada null move budaması için kullanılır.
+    pub fn make_null_move(&self) -> Board {
+        let keys = zobrist::keys();
+        let mut b = *self;
+        if let Some(ep) = b.ep.take() {
+            b.hash ^= keys.ep_file[ep.file() as usize];
+        }
+        b.halfmove += 1;
+        b.side = !self.side;
+        b.hash ^= keys.side;
+        b
+    }
+
+    /// Bu tarafın piyon ve şah dışında taşı var mı? Yoksa "zugzwang" riski
+    /// yüksektir (hamle yapmak zorunda olmak dezavantaj olur) ve null move güvenilmez.
+    pub fn has_non_pawn_material(&self, color: Color) -> bool {
+        let pawns_and_king = self.pieces(PieceType::Pawn) | self.pieces(PieceType::King);
+        (self.color_bb(color) & !pawns_and_king).any()
+    }
+
     fn put_piece(&mut self, piece: Piece, sq: Square) {
         let bb = Bitboard::from_square(sq);
         self.pieces[piece.kind.index()] |= bb;

@@ -202,6 +202,34 @@ impl<'a> Searcher<'a> {
         }
 
         let us = board.side_to_move();
+
+        // Null move budaması: "Hamle hakkımı rakibe bedavaya versem bile hâlâ
+        // beta'nın üstünde miyim?" Pas geçip sığ bir arama yaparız. Rakip iki
+        // hamle üst üste oynamasına rağmen durumumuzu bozamıyorsa, gerçek bir
+        // hamleyle durum daha da iyi olacaktır: bu dalı budayabiliriz.
+        // Şah altındayken (pas geçmek kural dışı olur) ve sadece piyonlar
+        // kaldığında (zugzwang: hamle yapmak zorunda olmak zarar verebilir) yapılmaz.
+        if !pv_node
+            && !in_check
+            && ply > 0
+            && depth >= 3
+            && board.has_non_pawn_material(us)
+            && evaluate(board) >= beta
+        {
+            let reduction = 3 + depth / 4;
+            let child = board.make_null_move();
+            self.positions.push(hash);
+            let score = -self.negamax(&child, depth - 1 - reduction, -beta, -beta + 1, ply + 1);
+            self.positions.pop();
+            if self.stopped {
+                return 0;
+            }
+            if score >= beta {
+                // Pas geçerek bulunan mat puanına güvenme, sadece beta döndür.
+                return if score >= MATE_BOUND { beta } else { score };
+            }
+        }
+
         let mut moves = MoveList::new();
         generate_pseudo_legal(board, &mut moves);
         let mut scores = [0i32; 256];
