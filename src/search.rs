@@ -122,7 +122,7 @@ impl<'a> Searcher<'a> {
         for depth in 1..=self.limits.depth.max(1) {
             self.root_depth = depth;
             self.seldepth = 0;
-            let score = self.negamax(board, depth as i32, -INFINITY, INFINITY, 0);
+            let score = self.aspiration_search(board, depth, result.score);
 
             // Yarıda kesilen derinliğin sonucu güvenilmez: bir öncekini kullan.
             if self.stopped {
@@ -151,6 +151,42 @@ impl<'a> Searcher<'a> {
         }
         result.nodes = self.nodes;
         result
+    }
+
+    /// Aspiration windows: bir önceki derinliğin puanı genelde bu derinlikte de
+    /// yakın çıkar. (-sonsuz, +sonsuz) yerine o puanın etrafında dar bir pencereyle
+    /// ararız; dar pencere daha çok budama demektir. Puan pencerenin dışına
+    /// taşarsa ("fail low/high") pencereyi o yönde genişletip tekrar ararız.
+    fn aspiration_search(&mut self, board: &Board, depth: u32, previous_score: i32) -> i32 {
+        // Sığ derinliklerde puan henüz oynak: tam pencere.
+        if depth < ASPIRATION_MIN_DEPTH {
+            return self.negamax(board, depth as i32, -INFINITY, INFINITY, 0);
+        }
+
+        let mut delta = ASPIRATION_DELTA;
+        let mut alpha = (previous_score - delta).max(-INFINITY);
+        let mut beta = (previous_score + delta).min(INFINITY);
+        loop {
+            let score = self.negamax(board, depth as i32, alpha, beta, 0);
+            if self.stopped {
+                return score;
+            }
+            if score <= alpha {
+                // Beklenenden kötü: alt sınırı aç (üst sınırı biraz daralt).
+                beta = (alpha + beta) / 2;
+                alpha = (score - delta).max(-INFINITY);
+            } else if score >= beta {
+                // Beklenenden iyi: üst sınırı aç.
+                beta = (score + delta).min(INFINITY);
+            } else {
+                return score;
+            }
+            delta += delta / 2;
+            if delta > ASPIRATION_GIVE_UP {
+                alpha = -INFINITY;
+                beta = INFINITY;
+            }
+        }
     }
 
     fn negamax(&mut self, board: &Board, mut depth: i32, mut alpha: i32, beta: i32, ply: usize) -> i32 {
@@ -527,6 +563,12 @@ fn move_order_score(board: &Board, mv: Move, tt_move: Move) -> i32 {
     }
     0
 }
+
+/// Aspiration windows: bu derinlikten itibaren, ilk pencere ± bu kadar santipiyon.
+/// Pencere bu sınırı aşacak kadar genişlerse tam pencereye geçilir.
+const ASPIRATION_MIN_DEPTH: u32 = 4;
+const ASPIRATION_DELTA: i32 = 25;
+const ASPIRATION_GIVE_UP: i32 = 1000;
 
 /// Reverse futility pruning en fazla bu derinlikte ve derinlik başına bu payla uygulanır.
 const RFP_MAX_DEPTH: i32 = 6;
