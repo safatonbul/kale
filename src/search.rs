@@ -26,7 +26,7 @@ use crate::eval::{evaluate, PIECE_VALUES};
 use crate::movegen::{generate_pseudo_legal, legal_moves};
 use crate::moves::{Move, MoveList};
 use crate::tt::{Bound, TranspositionTable};
-use crate::types::PieceType;
+use crate::types::{Color, PieceType};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -74,7 +74,13 @@ pub struct Searcher<'a> {
     root_depth: u32,
     stopped: bool,
     /// Oyunda ve arama yolunda geçilen pozisyonların parmak izleri (tekrar tespiti için).
-    history: Vec<u64>,
+    positions: Vec<u64>,
+    /// Killer hamleler: her derinlikte (ply) son zamanlarda beta budaması yapan
+    /// iki sessiz hamle. Kardeş pozisyonlarda da işe yarama ihtimalleri yüksek.
+    killers: [[Move; 2]; MAX_PLY],
+    /// History: [renk][kaynak][hedef] bir sessiz hamlenin aramanın genelinde
+    /// ne kadar sık budama yaptığının puanı.
+    quiet_history: Box<[[[i32; 64]; 64]; 2]>,
     /// Üçgen PV tablosu: pv[ply] o derinlikten başlayan en iyi hamle dizisi.
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
     pv_len: [usize; MAX_PLY],
@@ -98,7 +104,9 @@ impl<'a> Searcher<'a> {
             seldepth: 0,
             root_depth: 0,
             stopped: false,
-            history: game_history,
+            positions: game_history,
+            killers: [[Move::NULL; 2]; MAX_PLY],
+            quiet_history: Box::new([[[0; 64]; 64]; 2]),
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
             print_info: true,
@@ -193,20 +201,31 @@ impl<'a> Searcher<'a> {
             }
         }
 
+        let us = board.side_to_move();
         let mut moves = MoveList::new();
         generate_pseudo_legal(board, &mut moves);
         let mut scores = [0i32; 256];
         for (i, &mv) in moves.iter().enumerate() {
             scores[i] = move_order_score(board, mv, tt_move);
+            if is_quiet(mv) && mv != tt_move {
+                scores[i] = if mv == self.killers[ply][0] {
+                    KILLER_1_SCORE
+                } else if mv == self.killers[ply][1] {
+                    KILLER_2_SCORE
+                } else {
+                    self.quiet_history[us.index()][mv.from().index()][mv.to().index()]
+                };
+            }
         }
 
-        let us = board.side_to_move();
         let original_alpha = alpha;
         let mut best_score = -INFINITY;
         let mut best_move = Move::NULL;
         let mut legal = 0;
+        // Denenen sessiz hamleler: budama olursa bunlar "işe yaramadı" diye cezalandırılır.
+        let mut quiets_tried = MoveList::new();
 
-        self.history.push(hash);
+        self.positions.push(hash);
         for i in 0..moves.len() {
             pick_next(&mut moves, &mut scores, i);
             let mv = moves[i];
@@ -231,7 +250,7 @@ impl<'a> Searcher<'a> {
             };
 
             if self.stopped {
-                self.history.pop();
+                self.positions.pop();
                 return 0;
             }
 
@@ -242,12 +261,19 @@ impl<'a> Searcher<'a> {
                     alpha = score;
                     self.update_pv(ply, mv);
                     if alpha >= beta {
-                        break; // Beta budaması: rakip bu dala girmez.
+                        // Beta budaması: rakip bu dala girmez.
+                        if is_quiet(mv) {
+                            self.reward_quiet(us, mv, &quiets_tried, depth, ply);
+                        }
+                        break;
                     }
                 }
             }
+            if is_quiet(mv) {
+                quiets_tried.push(mv);
+            }
         }
-        self.history.pop();
+        self.positions.pop();
 
         if legal == 0 {
             // Hamle yok: şah altındaysak mat, değilsek pat (berabere).
@@ -345,10 +371,25 @@ impl<'a> Searcher<'a> {
         // Son piyon hamlesi/taş alımından sonraki pozisyonlara bakmak yeter
         // (ondan öncekiler zaten bir daha tekrarlanamaz). Sıra aynı tarafta
         // olmalı, bu yüzden ikişer ikişer geri gideriz.
-        let n = self.history.len();
+        let n = self.positions.len();
         let window = (board.halfmove_clock() as usize).min(n);
-        let repeated = self.history[n - window..].iter().rev().skip(1).step_by(2).any(|&h| h == board.hash());
+        let repeated = self.positions[n - window..].iter().rev().skip(1).step_by(2).any(|&h| h == board.hash());
         repeated || insufficient_material(board)
+    }
+
+    /// Budama yapan sessiz hamleyi ödüllendir, ondan önce denenip budama
+    /// yapamayanları cezalandır. Derin aramalardaki budamalar daha değerli.
+    fn reward_quiet(&mut self, us: Color, mv: Move, quiets_tried: &MoveList, depth: i32, ply: usize) {
+        if self.killers[ply][0] != mv {
+            self.killers[ply][1] = self.killers[ply][0];
+            self.killers[ply][0] = mv;
+        }
+        let bonus = (depth * depth).min(HISTORY_MAX / 4);
+        let table = &mut self.quiet_history[us.index()];
+        update_history(&mut table[mv.from().index()][mv.to().index()], bonus);
+        for &tried in quiets_tried.iter() {
+            update_history(&mut table[tried.from().index()][tried.to().index()], -bonus);
+        }
     }
 
     fn update_pv(&mut self, ply: usize, mv: Move) {
@@ -425,6 +466,26 @@ fn move_order_score(board: &Board, mv: Move, tt_move: Move) -> i32 {
         return 90_000;
     }
     0
+}
+
+// Sessiz hamle sıralaması: taş almalardan (100_000+) ve vezir terfisinden
+// (90_000) sonra killer'lar, sonra history puanına göre diğerleri.
+const KILLER_1_SCORE: i32 = 80_000;
+const KILLER_2_SCORE: i32 = 79_000;
+/// History puanları bu aralıkta kalır: [-HISTORY_MAX, HISTORY_MAX].
+const HISTORY_MAX: i32 = 16_384;
+
+/// Taş almayan ve terfi olmayan hamle.
+#[inline]
+fn is_quiet(mv: Move) -> bool {
+    !mv.is_capture() && !mv.is_promotion()
+}
+
+/// "Yerçekimli" güncelleme: puan sınıra yaklaştıkça artış küçülür, böylece
+/// değerler taşmaz ve eski bilgiler yavaş yavaş yerini yenilerine bırakır.
+#[inline]
+fn update_history(entry: &mut i32, bonus: i32) {
+    *entry += bonus - *entry * bonus.abs() / HISTORY_MAX;
 }
 
 /// Kalan hamleler içinden en yüksek puanlıyı `start` konumuna getirir.
