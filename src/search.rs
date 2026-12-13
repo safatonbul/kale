@@ -27,6 +27,7 @@ use crate::movegen::{generate_pseudo_legal, legal_moves};
 use crate::moves::{Move, MoveList};
 use crate::tt::{Bound, TranspositionTable};
 use crate::types::{Color, PieceType};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -264,17 +265,36 @@ impl<'a> Searcher<'a> {
             }
             legal += 1;
 
+            let new_depth = depth - 1;
             let score = if legal == 1 {
-                -self.negamax(&child, depth - 1, -beta, -alpha, ply + 1)
+                -self.negamax(&child, new_depth, -beta, -alpha, ply + 1)
             } else {
-                // PVS: önce dar pencereyle "alpha'dan iyi mi?" diye sor (ucuz).
-                let score = -self.negamax(&child, depth - 1, -alpha - 1, -alpha, ply + 1);
-                // Evet çıktıysa gerçek puanı öğrenmek için tam pencereyle tekrar ara.
-                if score > alpha && score < beta {
-                    -self.negamax(&child, depth - 1, -beta, -alpha, ply + 1)
-                } else {
-                    score
+                // LMR (Late Move Reductions): hamle sıralaması iyi olduğu için
+                // listenin sonlarındaki sessiz hamlelerin iyi çıkma ihtimali düşük.
+                // Onları daha sığ ara; sürpriz yaparlarsa tam derinlikte tekrar bak.
+                let mut reduction = 0;
+                if depth >= 3 && is_quiet(mv) && !in_check && !child.in_check() {
+                    reduction = lmr_reduction(depth, legal);
+                    if pv_node {
+                        reduction -= 1;
+                    }
+                    if mv == self.killers[ply][0] || mv == self.killers[ply][1] {
+                        reduction -= 1;
+                    }
+                    reduction = reduction.clamp(0, new_depth - 1);
                 }
+
+                // PVS: önce dar pencereyle "alpha'dan iyi mi?" diye sor (ucuz).
+                let mut score = -self.negamax(&child, new_depth - reduction, -alpha - 1, -alpha, ply + 1);
+                // Kısaltılmış arama iyi çıktıysa, tam derinlikte doğrula.
+                if score > alpha && reduction > 0 {
+                    score = -self.negamax(&child, new_depth, -alpha - 1, -alpha, ply + 1);
+                }
+                // Hâlâ iyiyse gerçek puanı öğrenmek için tam pencereyle tekrar ara.
+                if score > alpha && score < beta {
+                    score = -self.negamax(&child, new_depth, -beta, -alpha, ply + 1);
+                }
+                score
             };
 
             if self.stopped {
@@ -502,6 +522,22 @@ const KILLER_1_SCORE: i32 = 80_000;
 const KILLER_2_SCORE: i32 = 79_000;
 /// History puanları bu aralıkta kalır: [-HISTORY_MAX, HISTORY_MAX].
 const HISTORY_MAX: i32 = 16_384;
+
+/// LMR'de kaç hamle derinlik azaltılacağı. Derinlik arttıkça ve hamle listede
+/// geriledikçe azaltma logaritmik olarak büyür. Tablo bir kez hesaplanır.
+fn lmr_reduction(depth: i32, move_number: usize) -> i32 {
+    static TABLE: OnceLock<[[i32; 64]; 64]> = OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut table = [[0; 64]; 64];
+        for (d, row) in table.iter_mut().enumerate().skip(1) {
+            for (m, cell) in row.iter_mut().enumerate().skip(1) {
+                *cell = (0.75 + (d as f64).ln() * (m as f64).ln() / 2.25) as i32;
+            }
+        }
+        table
+    });
+    table[(depth.max(0) as usize).min(63)][move_number.min(63)]
+}
 
 /// Taş almayan ve terfi olmayan hamle.
 #[inline]
