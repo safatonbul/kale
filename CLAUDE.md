@@ -44,5 +44,8 @@ Motoru ölçerken/oynatırken her zaman `--release` kullan; optimizasyonsuz derl
 
 Çalıştırma: `powershell -ExecutionPolicy Bypass -File scripts\sprt.ps1 -Base HEAD`
 Testler sırayla çalışmalı (aynı anda iki maç = bozuk sonuç). Commit mesajına bench düğüm sayısı ve SPRT sonucu yazılır.
-6. 🔄 NNUE (`nnue` dalı): ✅ datagen, ✅ eğitim betiği, ✅ artımlı çıkarım — sürüyor: 300k oyunluk ilk veri (~30M poz., HCE motoruyla 5000 düğüm), sonra eğitim + SPRT vs master
-   Sonra: yeni ağla tekrar veri üret → daha iyi ağ (her tur güçlenir)
+6. ✅ NNUE ilk tur (14 Ara 2026): 300k oyun / 31.2M poz. (HCE motoru, 5000 düğüm), 768→256x2→1 SCReLU, 40 epoch
+   SPRT vs elle yazılmış değerlendirme: **+363 ± 52 Elo** (336 oyun, 279G 17M 40B)
+   Ölçüm (3b968f7, 10+0.1, 600 oyun): SF-2400 %79, SF-2600 %66, SF-2800 %34.5 → ~2650-2700 (SF ölçeği kısa sürede şişkin olabilir)
+7. Sırada: NNUE ağıyla yeni veri üret → 2. ağ (daha büyük veri, belki 512 nöron); çıkarım hızı (SIMD, accumulator tembel güncelleme);
+   arama: SEE ile ana aramada budama, history iyileştirmeleri, çoklu iş parçacığı (Lazy SMP)
