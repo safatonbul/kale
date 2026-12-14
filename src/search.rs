@@ -312,6 +312,23 @@ impl<'a> Searcher<'a> {
                 continue;
             }
             legal += 1;
+            let gives_check = child.in_check();
+
+            // Futility pruning: Sığ derinlikte, ilk izlenimimiz alpha'nın çok
+            // altındaysa, sessiz bir hamlenin (taş almıyor, şah çekmiyor) aradaki
+            // farkı kapatması pek olası değil: bu hamleye hiç bakma.
+            // İlk yasal hamle her zaman aranır ki mat/pat yanlış tespit edilmesin.
+            if !pv_node
+                && !in_check
+                && legal > 1
+                && depth <= FUTILITY_MAX_DEPTH
+                && is_quiet(mv)
+                && !gives_check
+                && alpha.abs() < MATE_BOUND
+                && static_eval + FUTILITY_BASE + FUTILITY_PER_DEPTH * depth <= alpha
+            {
+                continue;
+            }
 
             let new_depth = depth - 1;
             let score = if legal == 1 {
@@ -321,7 +338,7 @@ impl<'a> Searcher<'a> {
                 // listenin sonlarındaki sessiz hamlelerin iyi çıkma ihtimali düşük.
                 // Onları daha sığ ara; sürpriz yaparlarsa tam derinlikte tekrar bak.
                 let mut reduction = 0;
-                if depth >= 3 && is_quiet(mv) && !in_check && !child.in_check() {
+                if depth >= 3 && is_quiet(mv) && !in_check && !gives_check {
                     reduction = lmr_reduction(depth, legal);
                     if pv_node {
                         reduction -= 1;
@@ -569,6 +586,11 @@ fn move_order_score(board: &Board, mv: Move, tt_move: Move) -> i32 {
 const ASPIRATION_MIN_DEPTH: u32 = 4;
 const ASPIRATION_DELTA: i32 = 25;
 const ASPIRATION_GIVE_UP: i32 = 1000;
+
+/// Futility pruning en fazla bu derinlikte; pay = taban + derinlik başına artış.
+const FUTILITY_MAX_DEPTH: i32 = 6;
+const FUTILITY_BASE: i32 = 100;
+const FUTILITY_PER_DEPTH: i32 = 100;
 
 /// Reverse futility pruning en fazla bu derinlikte ve derinlik başına bu payla uygulanır.
 const RFP_MAX_DEPTH: i32 = 6;
