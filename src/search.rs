@@ -22,7 +22,8 @@
 //!   daha iyi değil, değil mi?" diye ucuz bir dar pencereyle ara.
 
 use crate::board::Board;
-use crate::eval::{evaluate, PIECE_VALUES};
+use crate::eval::PIECE_VALUES;
+use crate::nnue::{self, Accumulator};
 use crate::movegen::{generate_pseudo_legal, legal_moves};
 use crate::moves::{Move, MoveList};
 use crate::see::see_ge;
@@ -91,6 +92,9 @@ pub struct Searcher<'a> {
     /// Üçgen PV tablosu: pv[ply] o derinlikten başlayan en iyi hamle dizisi.
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
     pv_len: [usize; MAX_PLY],
+    /// NNUE accumulator yığını: accumulators[ply] o derinlikteki pozisyonun.
+    /// Her çocuk pozisyonunki ebeveyninkinden güncellenerek hesaplanır.
+    accumulators: Box<[Accumulator; MAX_PLY + 1]>,
     /// UCI "info" satırlarını yazdır.
     pub print_info: bool,
 }
@@ -116,6 +120,7 @@ impl<'a> Searcher<'a> {
             quiet_history: Box::new([[[0; 64]; 64]; 2]),
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
+            accumulators: vec![[[0; nnue::HIDDEN]; 2]; MAX_PLY + 1].try_into().unwrap(),
             print_info: true,
         }
     }
@@ -123,6 +128,7 @@ impl<'a> Searcher<'a> {
     /// Iterative deepening: derinliği birer birer artırarak ara.
     pub fn search(&mut self, board: &Board) -> SearchResult {
         self.start = Instant::now();
+        self.accumulators[0] = nnue::refresh(board);
         let mut result = SearchResult { best_move: Move::NULL, score: 0, depth: 0, nodes: 0, pv: Vec::new() };
 
         for depth in 1..=self.limits.depth.max(1) {
@@ -223,7 +229,7 @@ impl<'a> Searcher<'a> {
                 return 0;
             }
             if ply >= MAX_PLY - 1 {
-                return evaluate(board);
+                return self.evaluate(board, ply);
             }
         }
 
@@ -250,7 +256,7 @@ impl<'a> Searcher<'a> {
         let us = board.side_to_move();
         // Pozisyonun "durağan" değerlendirmesi: hiç arama yapmadan ilk izlenim.
         // Şah altındayken anlamsızdır (tehdit hemen çözülmeli).
-        let static_eval = if in_check { -INFINITY } else { evaluate(board) };
+        let static_eval = if in_check { -INFINITY } else { self.evaluate(board, ply) };
 
         // Reverse futility pruning: Sığ derinlikte, ilk izlenimimiz beta'nın
         // fazlasıyla üstündeyse (derinlik başına bir güvenlik payıyla), rakibin
@@ -276,6 +282,7 @@ impl<'a> Searcher<'a> {
         {
             let reduction = 3 + depth / 4;
             let child = board.make_null_move();
+            self.accumulators[ply + 1] = self.accumulators[ply]; // taşlar yerinde
             self.positions.push(hash);
             let score = -self.negamax(&child, depth - 1 - reduction, -beta, -beta + 1, ply + 1);
             self.positions.pop();
@@ -339,6 +346,7 @@ impl<'a> Searcher<'a> {
                 continue;
             }
 
+            self.update_accumulator(board, &child, ply);
             let new_depth = depth - 1;
             let score = if legal == 1 {
                 -self.negamax(&child, new_depth, -beta, -alpha, ply + 1)
@@ -425,7 +433,7 @@ impl<'a> Searcher<'a> {
         self.nodes += 1;
         self.seldepth = self.seldepth.max(ply);
         if ply >= MAX_PLY - 1 {
-            return evaluate(board);
+            return self.evaluate(board, ply);
         }
 
         // Şah altındayken "hiçbir şey yapmama" seçeneği yoktur: tüm kaçışlara bak.
@@ -434,7 +442,7 @@ impl<'a> Searcher<'a> {
         if !in_check {
             // "Stand pat": taş almak zorunda değiliz, mevcut durum zaten yeterince
             // iyiyse burada durabiliriz.
-            let stand_pat = evaluate(board);
+            let stand_pat = self.evaluate(board, ply);
             if stand_pat >= beta {
                 return stand_pat;
             }
@@ -463,6 +471,7 @@ impl<'a> Searcher<'a> {
                 continue;
             }
             legal += 1;
+            self.update_accumulator(board, &child, ply);
 
             let score = -self.quiescence(&child, -beta, -alpha, ply + 1);
             if self.stopped {
@@ -512,6 +521,18 @@ impl<'a> Searcher<'a> {
         for &tried in quiets_tried.iter() {
             update_history(&mut table[tried.from().index()][tried.to().index()], -bonus);
         }
+    }
+
+    /// Sırası gelen tarafın gözünden NNUE puanı, hazır accumulator'dan.
+    #[inline]
+    fn evaluate(&self, board: &Board, ply: usize) -> i32 {
+        nnue::evaluate_accumulator(&self.accumulators[ply], board.side_to_move())
+    }
+
+    /// Çocuk pozisyonun (ply + 1) accumulator'ını ebeveyninkinden hesapla.
+    #[inline]
+    fn update_accumulator(&mut self, board: &Board, child: &Board, ply: usize) {
+        self.accumulators[ply + 1] = nnue::update(&self.accumulators[ply], board, child);
     }
 
     fn update_pv(&mut self, ply: usize, mv: Move) {

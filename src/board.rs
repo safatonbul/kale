@@ -224,6 +224,12 @@ impl Board {
         self.hash
     }
 
+    /// 64 karenin her birindeki taş (a1 = 0).
+    #[inline]
+    pub fn squares(&self) -> &[Option<Piece>; 64] {
+        &self.mailbox
+    }
+
     #[inline]
     pub fn piece_at(&self, sq: Square) -> Option<Piece> {
         self.mailbox[sq.index()]

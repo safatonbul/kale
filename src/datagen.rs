@@ -203,3 +203,66 @@ fn play_game(rng: &mut Rng, tt: &mut TranspositionTable, nodes: u64) -> Option<G
 fn is_quiet(mv: Move) -> bool {
     !mv.is_capture() && !mv.is_promotion()
 }
+
+/// Bir pozisyonun ikili (binary) kaydı: 68 bayt, sabit boyutlu.
+/// Python tarafı dosyayı doğrudan dev bir bayt dizisi olarak okuyup ekran
+/// kartına yükler; metin ayrıştırmaktan yüzlerce kat hızlı.
+///
+/// ```text
+/// bayt  0..32   taşların kareleri (0-63), boş yuvalar 0
+/// bayt 32..64   taş kodları: renk * 6 + tür (beyaz piyon 0 ... siyah şah 11), boş 255
+/// bayt 64..66   puan, beyaz açısından (i16, little-endian)
+/// bayt 66       sonuç, beyaz açısından: 0 kayıp, 1 berabere, 2 kazanç
+/// bayt 67       sıra: 0 beyaz, 1 siyah
+/// ```
+pub const RECORD_SIZE: usize = 68;
+
+/// `kale convert girdi.txt çıktı.bin`: metin veriyi ikili formata çevirir.
+/// Bozuk satırlar (ör. üretim sürerken yarım yazılmış son satır) atlanır.
+pub fn convert(input: &str, output: &str) {
+    use std::io::{BufRead, BufReader};
+    crate::init();
+    let reader = BufReader::new(std::fs::File::open(input).expect("girdi açılamadı"));
+    let mut out = BufWriter::new(std::fs::File::create(output).expect("çıktı oluşturulamadı"));
+    let (mut written, mut skipped) = (0u64, 0u64);
+
+    for line in reader.lines() {
+        let Ok(line) = line else {
+            skipped += 1;
+            continue;
+        };
+        match encode(&line) {
+            Some(record) => {
+                out.write_all(&record).expect("yazılamadı");
+                written += 1;
+            }
+            None => skipped += 1,
+        }
+    }
+    out.flush().expect("yazılamadı");
+    println!("{written} pozisyon yazıldı, {skipped} satır atlandı → {output}");
+}
+
+fn encode(line: &str) -> Option<[u8; RECORD_SIZE]> {
+    let mut parts = line.split('|').map(str::trim);
+    let board = Board::from_fen(parts.next()?).ok()?;
+    let score: i16 = parts.next()?.parse().ok()?;
+    let result = match parts.next()? {
+        "0.0" => 0,
+        "0.5" => 1,
+        "1.0" => 2,
+        _ => return None,
+    };
+
+    let mut record = [0u8; RECORD_SIZE];
+    record[32..64].fill(255);
+    for (i, sq) in board.occupied().enumerate() {
+        let piece = board.piece_at(sq)?;
+        record[i] = sq.index() as u8;
+        record[32 + i] = (piece.color.index() * 6 + piece.kind.index()) as u8;
+    }
+    record[64..66].copy_from_slice(&score.to_le_bytes());
+    record[66] = result;
+    record[67] = board.side_to_move().index() as u8;
+    Some(record)
+}

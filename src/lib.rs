@@ -10,7 +10,8 @@
 //! - `movegen`:  yasal hamle üretimi
 //! - `perft`:    hamle üretimi doğruluk testi
 //! - `datagen`:  NNUE eğitimi için self-play veri üretimi
-//! - `eval`:     pozisyon değerlendirmesi
+//! - `eval`:     pozisyon değerlendirmesi (NNUE'ye yönlendirir + eski elle yazılmış hali)
+//! - `nnue`:     sinir ağı değerlendirmesi
 //! - `tt`:       transposition table (aramanın hafızası)
 //! - `search`:   alpha-beta araması
 //! - `see`:      taş alışverişi hesabı (static exchange evaluation)
@@ -22,6 +23,7 @@ pub mod datagen;
 pub mod board;
 pub mod eval;
 pub mod movegen;
+pub mod nnue;
 pub mod moves;
 pub mod perft;
 mod rng;

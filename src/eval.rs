@@ -108,7 +108,15 @@ const KING_ENDGAME: [i32; 64] = [
     -50,-30,-30,-30,-30,-30,-30,-50,
 ];
 
+/// Motorun kullandığı değerlendirme: NNUE (bkz. `nnue.rs`).
+#[inline]
 pub fn evaluate(board: &Board) -> i32 {
+    crate::nnue::evaluate(board)
+}
+
+/// Elle yazılmış eski değerlendirme. Artık aramada kullanılmıyor; karşılaştırma
+/// ve öğrenme için duruyor.
+pub fn evaluate_classic(board: &Board) -> i32 {
     // Oyun ortası ve oyun sonu puanları ayrı toplanır, sonra evreye göre karıştırılır
     // ("tapered evaluation"). Böylece şah, taşlar azaldıkça yavaş yavaş merkeze çekilir.
     let mut middlegame = 0;
@@ -164,7 +172,7 @@ mod tests {
 
     #[test]
     fn start_position_is_equal() {
-        assert_eq!(evaluate(&Board::startpos()), 0);
+        assert_eq!(evaluate_classic(&Board::startpos()), 0);
     }
 
     #[test]
@@ -172,12 +180,12 @@ mod tests {
         // Aynı pozisyonun renkleri ters çevrilmiş hali: sıradaki taraf için puan aynı olmalı.
         let original = Board::from_fen("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1").unwrap();
         let mirrored = Board::from_fen("r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1").unwrap();
-        assert_eq!(evaluate(&original), evaluate(&mirrored));
+        assert_eq!(evaluate_classic(&original), evaluate_classic(&mirrored));
     }
 
     #[test]
     fn extra_queen_is_winning() {
         let board = Board::from_fen("4k3/8/8/8/8/8/8/3QK3 w - - 0 1").unwrap();
-        assert!(evaluate(&board) > 800);
+        assert!(evaluate_classic(&board) > 800);
     }
 }

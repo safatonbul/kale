@@ -14,6 +14,7 @@ fn main() {
         Some("perft") => run_perft(&args[1..]),
         Some("bench") => run_bench(&args[1..]),
         Some("datagen") => run_datagen(&args[1..]),
+        Some("convert") if args.len() == 3 => kale::datagen::convert(&args[1], &args[2]),
         Some(_) => {
             println!("Kullanım:");
             println!("  kale                          UCI modu (satranç arayüzleri için)");
@@ -21,6 +22,8 @@ fn main() {
             println!("  kale bench [derinlik]         sabit pozisyon setinde arama testi");
             println!("  kale datagen <oyun> [iş parçacığı] [düğüm] [dosya]");
             println!("                                NNUE için self-play veri üret");
+            println!("  kale convert <girdi.txt> <çıktı.bin>");
+            println!("                                veriyi eğitim için ikili formata çevir");
         }
     }
 }
