@@ -191,6 +191,7 @@ fn parse_go(args: &[&str], side: Color, move_overhead: u64) -> Limits {
             ("winc", Color::White) | ("binc", Color::Black) => increment = value(i).unwrap_or(0),
             ("movestogo", _) => moves_to_go = value(i),
             ("movetime", _) => move_time = value(i),
+            ("nodes", _) => limits.hard_nodes = value(i),
             ("depth", _) => {
                 if let Some(d) = value(i) {
                     limits.depth = (d as u32).clamp(1, MAX_PLY as u32 - 1);

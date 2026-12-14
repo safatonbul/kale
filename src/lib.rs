@@ -9,6 +9,7 @@
 //! - `board`:    tahta durumu, FEN, hamle yapma
 //! - `movegen`:  yasal hamle üretimi
 //! - `perft`:    hamle üretimi doğruluk testi
+//! - `datagen`:  NNUE eğitimi için self-play veri üretimi
 //! - `eval`:     pozisyon değerlendirmesi
 //! - `tt`:       transposition table (aramanın hafızası)
 //! - `search`:   alpha-beta araması
@@ -17,6 +18,7 @@
 
 pub mod attacks;
 pub mod bitboard;
+pub mod datagen;
 pub mod board;
 pub mod eval;
 pub mod movegen;

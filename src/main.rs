@@ -13,11 +13,14 @@ fn main() {
         None => kale::uci::run(),
         Some("perft") => run_perft(&args[1..]),
         Some("bench") => run_bench(&args[1..]),
+        Some("datagen") => run_datagen(&args[1..]),
         Some(_) => {
             println!("Kullanım:");
             println!("  kale                          UCI modu (satranç arayüzleri için)");
             println!("  kale perft <derinlik> [FEN]   hamle üretimini say ve hızını ölç");
             println!("  kale bench [derinlik]         sabit pozisyon setinde arama testi");
+            println!("  kale datagen <oyun> [iş parçacığı] [düğüm] [dosya]");
+            println!("                                NNUE için self-play veri üret");
         }
     }
 }
@@ -98,4 +101,14 @@ fn run_bench(args: &[String]) {
     println!("Toplam düğüm: {total_nodes}");
     println!("Süre: {seconds:.2} sn");
     println!("Hız:  {:.0} düğüm/sn", total_nodes as f64 / seconds);
+}
+
+/// `kale datagen 100000 14 5000 data/selfplay.txt`
+fn run_datagen(args: &[String]) {
+    let arg = |i: usize, default: u64| args.get(i).and_then(|v| v.parse().ok()).unwrap_or(default);
+    let games = arg(0, 1000);
+    let threads = arg(1, 14).max(1) as usize;
+    let nodes = arg(2, 5000).max(1);
+    let path = args.get(3).map_or("data/selfplay.txt", String::as_str);
+    kale::datagen::run(games, threads, nodes, path);
 }

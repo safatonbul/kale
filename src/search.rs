@@ -48,11 +48,16 @@ pub struct Limits {
     pub soft_time: Option<Duration>,
     /// Bu süre dolunca aramayı hemen kes.
     pub hard_time: Option<Duration>,
+    /// Bu kadar düğüme ulaşıldıysa yeni bir derinliğe başlama. Veri üretiminde
+    /// süre yerine kullanılır: bilgisayar ne kadar meşgul olursa olsun sonuç aynı.
+    pub soft_nodes: Option<u64>,
+    /// Bu kadar düğüme ulaşılınca aramayı hemen kes.
+    pub hard_nodes: Option<u64>,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { depth: MAX_PLY as u32 - 1, soft_time: None, hard_time: None }
+        Limits { depth: MAX_PLY as u32 - 1, soft_time: None, hard_time: None, soft_nodes: None, hard_nodes: None }
     }
 }
 
@@ -142,6 +147,9 @@ impl<'a> Searcher<'a> {
                 break; // Yasal hamle yok (mat ya da pat).
             }
             if self.limits.soft_time.is_some_and(|soft| self.start.elapsed() >= soft) {
+                break;
+            }
+            if self.limits.soft_nodes.is_some_and(|soft| self.nodes >= soft) {
                 break;
             }
         }
@@ -521,7 +529,8 @@ impl<'a> Searcher<'a> {
     fn should_stop(&mut self) -> bool {
         if !self.stopped && self.root_depth > 1 && self.nodes & 2047 == 0 {
             let out_of_time = self.limits.hard_time.is_some_and(|hard| self.start.elapsed() >= hard);
-            if out_of_time || self.stop.load(Ordering::Relaxed) {
+            let out_of_nodes = self.limits.hard_nodes.is_some_and(|hard| self.nodes >= hard);
+            if out_of_time || out_of_nodes || self.stop.load(Ordering::Relaxed) {
                 self.stopped = true;
             }
         }
@@ -674,7 +683,7 @@ fn score_from_tt(score: i32, ply: usize) -> i32 {
 }
 
 /// Hiçbir tarafın mat edemeyeceği durumlar: şah-şah, şah+at-şah, şah+fil-şah.
-fn insufficient_material(board: &Board) -> bool {
+pub fn insufficient_material(board: &Board) -> bool {
     let heavy = board.pieces(PieceType::Pawn) | board.pieces(PieceType::Rook) | board.pieces(PieceType::Queen);
     let minors = board.pieces(PieceType::Knight) | board.pieces(PieceType::Bishop);
     heavy.is_empty() && minors.count() <= 1
