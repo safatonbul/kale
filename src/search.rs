@@ -25,6 +25,7 @@ use crate::board::Board;
 use crate::eval::{evaluate, PIECE_VALUES};
 use crate::movegen::{generate_pseudo_legal, legal_moves};
 use crate::moves::{Move, MoveList};
+use crate::see::see_ge;
 use crate::tt::{Bound, TranspositionTable};
 use crate::types::{Color, PieceType};
 use std::sync::OnceLock;
@@ -573,7 +574,10 @@ fn move_order_score(board: &Board, mv: Move, tt_move: Move) -> i32 {
             board.piece_at(mv.to()).map_or(PieceType::Pawn, |p| p.kind)
         };
         let attacker = board.piece_at(mv.from()).map_or(PieceType::Pawn, |p| p.kind);
-        return 100_000 + PIECE_VALUES[victim.index()] * 10 - PIECE_VALUES[attacker.index()];
+        let mvv_lva = PIECE_VALUES[victim.index()] * 10 - PIECE_VALUES[attacker.index()];
+        // SEE'ye göre zararına olan alışlar sessiz hamlelerin bile arkasına gider.
+        // Puanları negatif olduğu için quiescence onları hiç denemez.
+        return if see_ge(board, mv, 0) { 100_000 + mvv_lva } else { -100_000 + mvv_lva };
     }
     if mv.promotion() == Some(PieceType::Queen) {
         return 90_000;

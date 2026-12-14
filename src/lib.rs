@@ -12,6 +12,7 @@
 //! - `eval`:     pozisyon değerlendirmesi
 //! - `tt`:       transposition table (aramanın hafızası)
 //! - `search`:   alpha-beta araması
+//! - `see`:      taş alışverişi hesabı (static exchange evaluation)
 //! - `uci`:      satranç arayüzleriyle konuşma protokolü
 
 pub mod attacks;
@@ -23,6 +24,7 @@ pub mod moves;
 pub mod perft;
 mod rng;
 pub mod search;
+pub mod see;
 pub mod tt;
 pub mod types;
 pub mod uci;

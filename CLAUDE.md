@@ -14,7 +14,7 @@ Motoru ölçerken/oynatırken her zaman `--release` kullan; optimizasyonsuz derl
 
 ## Yapı (src/)
 `types` → `bitboard` → `attacks` (magic bitboard) → `zobrist` → `moves` → `board` (copy-make) → `movegen` (pseudo-legal + yasallık filtresi) → `perft`
-→ `eval` (geçici: taş değerleri + kare tabloları) → `tt` → `search` (negamax/PVS, ID, quiescence) → `uci`
+→ `eval` (geçici: taş değerleri + kare tabloları) → `see` (taş alışverişi hesabı) → `tt` → `search` (negamax/PVS, ID, quiescence) → `uci`
 
 ## Kurallar
 - **Hamle üretimine dokunan her değişiklikten sonra perft testleri geçmeli.** Tek bir sayı farkı = hata.
@@ -30,7 +30,9 @@ Motoru ölçerken/oynatırken her zaman `--release` kullan; optimizasyonsuz derl
 3. ✅ UCI protokolü
 4. ✅ Test altyapısı: `scripts\sprt.ps1` (sürüm vs sürüm), `scripts\gauntlet.ps1` (gücü sınırlı Stockfish'e karşı mutlak Elo)
 5. Arama iyileştirmeleri, her biri SPRT ile ölçülerek:
-   ✅ killer/history (+59), ✅ null move (+106), ✅ LMR (+76) — sırada: aspiration windows, RFP, futility, SEE...
+   ✅ killer/history (+59), ✅ null move (+106), ✅ LMR (+76), ✅ RFP (+77), ✅ aspiration windows (+44),
+   ✅ futility pruning (+12), ✅ SEE (+47)
+   Toplam bu turda ~+180 Elo → tahmini ~2350-2400. Sırada: NNUE (6. madde)
    Ölçüm (459a71a, 10+0.1, 600 oyun): SF-2200'e karşı %55 → ~2200 Elo
 
 Çalıştırma: `powershell -ExecutionPolicy Bypass -File scripts\sprt.ps1 -Base HEAD`
