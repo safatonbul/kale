@@ -107,6 +107,8 @@ pub struct Searcher<'a> {
     /// Her ply'da yapılan hamle (taş, hedef kare): continuation history için.
     /// Null move'da NO_PIECE.
     move_stack: [(usize, usize); MAX_PLY + 2],
+    /// Singular extension araması: bu ply'da aranmayacak (hariç tutulan) hamle.
+    excluded: [Move; MAX_PLY + 2],
     /// Üçgen PV tablosu: pv[ply] o derinlikten başlayan en iyi hamle dizisi.
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
     pv_len: [usize; MAX_PLY],
@@ -153,6 +155,7 @@ impl<'a> Searcher<'a> {
             cont_history: vec![[[[0; 64]; 12]; 64]; 12].try_into().unwrap(),
             capture_history: Box::new([[[0; 6]; 64]; 12]),
             move_stack: [(NO_PIECE, 0); MAX_PLY + 2],
+            excluded: [Move::NULL; MAX_PLY + 2],
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
             accumulators: vec![[[0; nnue::HIDDEN]; 2]; MAX_PLY + 1].try_into().unwrap(),
@@ -375,8 +378,12 @@ impl<'a> Searcher<'a> {
 
         // Hafızaya bak: bu pozisyonu yeterli derinlikte daha önce aradık mı?
         let hash = board.hash();
+        let excluded = self.excluded[ply];
+        let singular_search = excluded != Move::NULL;
         let mut tt_move = Move::NULL;
-        let tt_entry = self.tt.probe(hash);
+        // Hariç tutma aramasında TT'ye bakılmaz: oradaki sonuç hariç tutulan hamle
+        // dahil bulunmuştu, bu aramanın sorusu farklı.
+        let tt_entry = if singular_search { None } else { self.tt.probe(hash) };
         if let Some(entry) = tt_entry {
             tt_move = entry.best_move;
             // PV düğümlerinde kesme yapmayız ki ana varyant eksiksiz kalsın.
@@ -427,7 +434,7 @@ impl<'a> Searcher<'a> {
         // Reverse futility pruning: Sığ derinlikte, ilk izlenimimiz beta'nın
         // fazlasıyla üstündeyse (derinlik başına bir güvenlik payıyla), rakibin
         // kalan birkaç hamlede bu farkı kapatması pek olası değil: aramadan dön.
-        if !pv_node && !in_check && ply > 0 && depth <= RFP_MAX_DEPTH && beta.abs() < MATE_BOUND {
+        if !pv_node && !in_check && !singular_search && ply > 0 && depth <= RFP_MAX_DEPTH && beta.abs() < MATE_BOUND {
             if eval - RFP_MARGIN * (depth - improving as i32) >= beta {
                 return eval;
             }
@@ -441,6 +448,7 @@ impl<'a> Searcher<'a> {
         // kaldığında (zugzwang: hamle yapmak zorunda olmak zarar verebilir) yapılmaz.
         if !pv_node
             && !in_check
+            && !singular_search
             && ply > 0
             && depth >= 3
             && board.has_non_pawn_material(us)
@@ -467,6 +475,42 @@ impl<'a> Searcher<'a> {
         // Biraz sığ ara: bir sonraki iterasyonda TT'de hamle hazır olur.
         if tt_move == Move::NULL && depth >= IIR_MIN_DEPTH {
             depth -= 1;
+        }
+
+        // Singular extension: TT hamlesi bu pozisyonda TEK iyi hamle mi?
+        // TT puanının biraz altına (singular_beta) dar pencereyle, TT hamlesi
+        // HARİÇ, yarı derinlikte ara. Hiçbir başka hamle oraya yetişemiyorsa
+        // TT hamlesi zorunlu demektir (taşı kurtaran, taktiği bitiren tek yol):
+        // onu 1 ply daha derin ara ki sonucundan emin olalım.
+        let mut tt_extension = 0;
+        if let Some(entry) = tt_entry
+            && ply > 0
+            && depth >= SE_MIN_DEPTH
+            && tt_move != Move::NULL
+            && entry.depth as i32 >= depth - 3
+            && entry.bound != Bound::Upper
+        {
+            let tt_score = score_from_tt(entry.score as i32, ply);
+            if tt_score.abs() < MATE_BOUND {
+                let singular_beta = tt_score - SE_MARGIN_PER_DEPTH * depth;
+                self.excluded[ply] = tt_move;
+                let score = self.negamax(board, (depth - 1) / 2, singular_beta - 1, singular_beta, ply);
+                self.excluded[ply] = Move::NULL;
+                if self.stopped {
+                    return 0;
+                }
+                if score < singular_beta {
+                    tt_extension = 1;
+                } else if singular_beta >= beta {
+                    // Multi-cut: TT hamlesi olmadan bile beta'yı geçen başka hamleler
+                    // var; bu düğüm her durumda kesilecek, aramaya gerek yok.
+                    return singular_beta;
+                } else if tt_score >= beta {
+                    // TT hamlesi tek iyi hamle değil ve zaten kesme bekleniyor:
+                    // onu biraz sığ ara (negatif uzatma), zaman başka hamlelere kalsın.
+                    tt_extension = -1;
+                }
+            }
         }
 
         let mut moves = MoveList::new();
@@ -502,6 +546,9 @@ impl<'a> Searcher<'a> {
         for i in 0..moves.len() {
             pick_next(&mut moves, &mut scores, i);
             let mv = moves[i];
+            if mv == excluded {
+                continue;
+            }
 
             // Hamleyi yapmadan önce budama (hamle yapmak ve accumulator güncellemek pahalı).
             // En az bir hamle mat olmayan bir sonuç verdikten sonra: yoksa mat/pat
@@ -556,7 +603,7 @@ impl<'a> Searcher<'a> {
             self.update_accumulator(board, &child, ply);
             self.move_stack[ply] = (piece_index(board, mv), mv.to().index());
             let nodes_before = self.nodes;
-            let new_depth = depth - 1;
+            let new_depth = depth - 1 + if mv == tt_move { tt_extension } else { 0 };
             let score = if legal == 1 {
                 -self.negamax(&child, new_depth, -beta, -alpha, ply + 1)
             } else {
@@ -628,6 +675,12 @@ impl<'a> Searcher<'a> {
         self.positions.pop();
 
         if legal == 0 {
+            // Hariç tutma aramasında hamle kalmadıysa: tek yasal hamle hariç tutulan
+            // hamleydi, yani o hamle kesinlikle tekil. Mat/pat değil, "alpha'ya
+            // yetişemedi" demek.
+            if singular_search {
+                return alpha;
+            }
             // Hamle yok: şah altındaysak mat, değilsek pat (berabere).
             return if in_check { -MATE + ply as i32 } else { 0 };
         }
@@ -641,7 +694,10 @@ impl<'a> Searcher<'a> {
         };
         // Hiçbir hamle alpha'yı geçemediyse "en iyi hamle" anlamsızdır, saklama.
         let stored_move = if bound == Bound::Upper { Move::NULL } else { best_move };
-        self.tt.store(hash, depth, score_to_tt(best_score, ply), bound, stored_move);
+        // Hariç tutma aramasının sonucu bu pozisyonun gerçek değeri değil: saklama.
+        if !singular_search {
+            self.tt.store(hash, depth, score_to_tt(best_score, ply), bound, stored_move);
+        }
 
         best_score
     }
@@ -916,6 +972,10 @@ fn move_order_score(board: &Board, mv: Move, tt_move: Move) -> i32 {
 const ASPIRATION_MIN_DEPTH: u32 = 4;
 const ASPIRATION_DELTA: i32 = 25;
 const ASPIRATION_GIVE_UP: i32 = 1000;
+
+/// Singular extension: en az bu derinlikte; singular_beta = TT puanı - pay x derinlik.
+const SE_MIN_DEPTH: i32 = 8;
+const SE_MARGIN_PER_DEPTH: i32 = 2;
 
 /// move_stack'te "hamle yok" (null move ya da kök öncesi).
 const NO_PIECE: usize = 12;
