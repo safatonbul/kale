@@ -28,7 +28,7 @@ use crate::movegen::{generate_pseudo_legal, legal_moves};
 use crate::moves::{Move, MoveList};
 use crate::see::see_ge;
 use crate::tt::{Bound, TranspositionTable};
-use crate::types::{Color, PieceType};
+use crate::types::PieceType;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -97,6 +97,16 @@ pub struct Searcher<'a> {
     /// History: [renk][kaynak][hedef] bir sessiz hamlenin aramanın genelinde
     /// ne kadar sık budama yaptığının puanı.
     quiet_history: Box<[[[i32; 64]; 64]; 2]>,
+    /// Continuation history: [önceki hamlenin taşı][önceki hamlenin hedefi][taş][hedef].
+    /// "Şu hamleden SONRA bu hamle iyi mi?" Bağlamlı history: rakibin son hamlesine
+    /// (1 ply önce) ve kendi son hamlemize (2 ply önce) göre ayrı ayrı bakılır.
+    cont_history: Box<[[[[i32; 64]; 12]; 64]; 12]>,
+    /// Capture history: [taş][hedef][alınan taşın türü]. MVV-LVA'nın kaba sırasını,
+    /// hangi alışların pratikte işe yaradığına göre ince ayarlar.
+    capture_history: Box<[[[i32; 6]; 64]; 12]>,
+    /// Her ply'da yapılan hamle (taş, hedef kare): continuation history için.
+    /// Null move'da NO_PIECE.
+    move_stack: [(usize, usize); MAX_PLY + 2],
     /// Üçgen PV tablosu: pv[ply] o derinlikten başlayan en iyi hamle dizisi.
     pv: Box<[[Move; MAX_PLY]; MAX_PLY]>,
     pv_len: [usize; MAX_PLY],
@@ -140,6 +150,9 @@ impl<'a> Searcher<'a> {
             positions: game_history,
             killers: [[Move::NULL; 2]; MAX_PLY],
             quiet_history: Box::new([[[0; 64]; 64]; 2]),
+            cont_history: vec![[[[0; 64]; 12]; 64]; 12].try_into().unwrap(),
+            capture_history: Box::new([[[0; 6]; 64]; 12]),
+            move_stack: [(NO_PIECE, 0); MAX_PLY + 2],
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
             accumulators: vec![[[0; nnue::HIDDEN]; 2]; MAX_PLY + 1].try_into().unwrap(),
@@ -435,6 +448,7 @@ impl<'a> Searcher<'a> {
         {
             let reduction = 3 + depth / 4;
             let child = board.make_null_move();
+            self.move_stack[ply] = (NO_PIECE, 0);
             self.accumulators[ply + 1] = self.accumulators[ply]; // taşlar yerinde
             self.positions.push(hash);
             let score = -self.negamax(&child, depth - 1 - reduction, -beta, -beta + 1, ply + 1);
@@ -466,8 +480,10 @@ impl<'a> Searcher<'a> {
                 } else if mv == self.killers[ply][1] {
                     KILLER_2_SCORE
                 } else {
-                    self.quiet_history[us.index()][mv.from().index()][mv.to().index()]
+                    self.quiet_score(board, mv, ply)
                 };
+            } else if mv.is_capture() && mv != tt_move {
+                scores[i] += self.capture_score(board, mv) / CAPTURE_HISTORY_ORDER_DIV;
             }
         }
 
@@ -477,6 +493,7 @@ impl<'a> Searcher<'a> {
         let mut legal = 0;
         // Denenen sessiz hamleler: budama olursa bunlar "işe yaramadı" diye cezalandırılır.
         let mut quiets_tried = MoveList::new();
+        let mut captures_tried = MoveList::new();
         // LMP: sığ derinlikte bu kadar hamle denendikten sonra sessiz hamleler atlanır.
         let lmp_limit = (LMP_BASE + depth * depth) as usize / if improving { 1 } else { 2 };
         let mut skip_quiets = false;
@@ -537,6 +554,7 @@ impl<'a> Searcher<'a> {
             }
 
             self.update_accumulator(board, &child, ply);
+            self.move_stack[ply] = (piece_index(board, mv), mv.to().index());
             let nodes_before = self.nodes;
             let new_depth = depth - 1;
             let score = if legal == 1 {
@@ -554,6 +572,8 @@ impl<'a> Searcher<'a> {
                     if mv == self.killers[ply][0] || mv == self.killers[ply][1] {
                         reduction -= 1;
                     }
+                    // Geçmişi iyi olan hamleyi daha az, kötü olanı daha çok kısalt.
+                    reduction -= self.quiet_score(board, mv, ply) / LMR_HISTORY_DIV;
                     reduction = reduction.clamp(0, new_depth - 1);
                 }
 
@@ -587,7 +607,13 @@ impl<'a> Searcher<'a> {
                     if alpha >= beta {
                         // Beta budaması: rakip bu dala girmez.
                         if is_quiet(mv) {
-                            self.reward_quiet(us, mv, &quiets_tried, depth, ply);
+                            self.reward_quiet(board, mv, &quiets_tried, depth, ply);
+                        } else if mv.is_capture() {
+                            self.update_capture(board, mv, depth_bonus(depth));
+                        }
+                        // Budama yapamayan alışlar her durumda cezalandırılır.
+                        for &tried in captures_tried.iter() {
+                            self.update_capture(board, tried, -depth_bonus(depth));
                         }
                         break;
                     }
@@ -595,6 +621,8 @@ impl<'a> Searcher<'a> {
             }
             if is_quiet(mv) {
                 quiets_tried.push(mv);
+            } else if mv.is_capture() {
+                captures_tried.push(mv);
             }
         }
         self.positions.pop();
@@ -736,17 +764,57 @@ impl<'a> Searcher<'a> {
 
     /// Budama yapan sessiz hamleyi ödüllendir, ondan önce denenip budama
     /// yapamayanları cezalandır. Derin aramalardaki budamalar daha değerli.
-    fn reward_quiet(&mut self, us: Color, mv: Move, quiets_tried: &MoveList, depth: i32, ply: usize) {
+    fn reward_quiet(&mut self, board: &Board, mv: Move, quiets_tried: &MoveList, depth: i32, ply: usize) {
         if self.killers[ply][0] != mv {
             self.killers[ply][1] = self.killers[ply][0];
             self.killers[ply][0] = mv;
         }
-        let bonus = (depth * depth).min(HISTORY_MAX / 4);
-        let table = &mut self.quiet_history[us.index()];
-        update_history(&mut table[mv.from().index()][mv.to().index()], bonus);
+        let bonus = depth_bonus(depth);
+        self.update_quiet(board, mv, ply, bonus);
         for &tried in quiets_tried.iter() {
-            update_history(&mut table[tried.from().index()][tried.to().index()], -bonus);
+            self.update_quiet(board, tried, ply, -bonus);
         }
+    }
+
+    /// Sessiz hamlenin sıralama puanı: düz history + iki continuation history.
+    #[inline]
+    fn quiet_score(&self, board: &Board, mv: Move, ply: usize) -> i32 {
+        let us = board.side_to_move().index();
+        let (piece, to) = (piece_index(board, mv), mv.to().index());
+        let mut score = self.quiet_history[us][mv.from().index()][to];
+        for back in [1, 2] {
+            if ply >= back {
+                let (prev_piece, prev_to) = self.move_stack[ply - back];
+                if prev_piece != NO_PIECE {
+                    score += self.cont_history[prev_piece][prev_to][piece][to];
+                }
+            }
+        }
+        score
+    }
+
+    fn update_quiet(&mut self, board: &Board, mv: Move, ply: usize, bonus: i32) {
+        let us = board.side_to_move().index();
+        let (piece, to) = (piece_index(board, mv), mv.to().index());
+        update_history(&mut self.quiet_history[us][mv.from().index()][to], bonus);
+        for back in [1, 2] {
+            if ply >= back {
+                let (prev_piece, prev_to) = self.move_stack[ply - back];
+                if prev_piece != NO_PIECE {
+                    update_history(&mut self.cont_history[prev_piece][prev_to][piece][to], bonus);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn capture_score(&self, board: &Board, mv: Move) -> i32 {
+        self.capture_history[piece_index(board, mv)][mv.to().index()][victim_kind(board, mv)]
+    }
+
+    fn update_capture(&mut self, board: &Board, mv: Move, bonus: i32) {
+        let entry = &mut self.capture_history[piece_index(board, mv)][mv.to().index()][victim_kind(board, mv)];
+        update_history(entry, bonus);
     }
 
     /// Sırası gelen tarafın gözünden NNUE puanı, hazır accumulator'dan.
@@ -849,6 +917,13 @@ const ASPIRATION_MIN_DEPTH: u32 = 4;
 const ASPIRATION_DELTA: i32 = 25;
 const ASPIRATION_GIVE_UP: i32 = 1000;
 
+/// move_stack'te "hamle yok" (null move ya da kök öncesi).
+const NO_PIECE: usize = 12;
+/// Capture history, sıralama puanına bu orana bölünerek eklenir (MVV-LVA kademelerini bozmasın).
+const CAPTURE_HISTORY_ORDER_DIV: i32 = 16;
+/// LMR: history puanının bu kadarı = 1 ply daha az/çok kısaltma.
+const LMR_HISTORY_DIV: i32 = 8192;
+
 /// Şah altındaki düğümlerin durağan değerlendirmesi yerine konan işaret.
 const NO_EVAL: i32 = i32::MIN;
 /// IIR bu derinlikten itibaren.
@@ -891,6 +966,28 @@ fn lmr_reduction(depth: i32, move_number: usize) -> i32 {
         table
     });
     table[(depth.max(0) as usize).min(63)][move_number.min(63)]
+}
+
+/// Hamle eden taşın 0..12 numarası (renk x 6 + tür).
+#[inline]
+fn piece_index(board: &Board, mv: Move) -> usize {
+    board.piece_at(mv.from()).map_or(0, |p| p.color.index() * 6 + p.kind.index())
+}
+
+/// Alınan taşın türü (geçerken almada piyon).
+#[inline]
+fn victim_kind(board: &Board, mv: Move) -> usize {
+    if mv.flag() == Move::EP_CAPTURE {
+        PieceType::Pawn.index()
+    } else {
+        board.piece_at(mv.to()).map_or(PieceType::Pawn.index(), |p| p.kind.index())
+    }
+}
+
+/// History güncellemesinin büyüklüğü: derin aramalardaki budamalar daha değerli.
+#[inline]
+fn depth_bonus(depth: i32) -> i32 {
+    (depth * depth).min(HISTORY_MAX / 4)
 }
 
 /// Taş almayan ve terfi olmayan hamle.
