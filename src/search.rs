@@ -27,6 +27,7 @@ use crate::nnue::{self, Accumulator};
 use crate::movegen::{generate_pseudo_legal, legal_moves};
 use crate::moves::{Move, MoveList};
 use crate::see::see_ge;
+use crate::syzygy;
 use crate::tt::{Bound, TranspositionTable};
 use crate::types::{Color, PieceType};
 use std::sync::OnceLock;
@@ -40,6 +41,10 @@ pub const MATE: i32 = 31_000;
 pub const MAX_PLY: usize = 128;
 /// Mutlak değeri bunun üstündeki puanlar "mat" demektir.
 const MATE_BOUND: i32 = MATE - MAX_PLY as i32;
+/// Oyun sonu tablosunun "kesin kazanç" puanı: her normal değerlendirmeden büyük,
+/// her gerçek mattan küçük. Mat gibi ply'a göre ayarlanır (daha yakın kazanç daha iyi).
+pub const TB_WIN: i32 = MATE - 2 * MAX_PLY as i32;
+const TB_WIN_BOUND: i32 = TB_WIN - MAX_PLY as i32;
 
 /// Zaman çarpanı bu derinlikten itibaren kullanılır; sığ derinliklerde en iyi
 /// hamle ve puan henüz çok oynak, onlara güvenmek yanıltır.
@@ -121,6 +126,8 @@ pub struct Searcher<'a> {
     clock_start: Instant,
     /// UCI "info" satırlarını yazdır.
     pub print_info: bool,
+    /// Oyun sonu tablosuna kaç kez bakıldı (bilgi satırı için).
+    tb_hits: u64,
 }
 
 impl<'a> Searcher<'a> {
@@ -152,6 +159,7 @@ impl<'a> Searcher<'a> {
             external_stop: None,
             clock_start: Instant::now(),
             print_info: true,
+            tb_hits: 0,
         }
     }
 
@@ -385,6 +393,35 @@ impl<'a> Searcher<'a> {
                 if usable {
                     return score;
                 }
+            }
+        }
+
+        // Oyun sonu tablosu: az taş kaldıysa sonucu tahmin etmeyiz, okuruz.
+        // Sadece yakalama ya da piyon hamlesinden hemen sonra bakılır (50 hamle
+        // sayacı 0): tablonun "kazanç"ı 50 hamle kuralını sıfırdan sayar; sayaç
+        // ilerlemişken okunan sonuç yanıltabilir. Her dalda zaten en fazla birkaç
+        // hamle sonra böyle bir an gelir.
+        if ply > 0
+            && !singular_search
+            && board.halfmove_clock() == 0
+            && let Some(wdl) = syzygy::probe_wdl(board)
+        {
+            self.tb_hits += 1;
+            // Kazanç: puan EN AZ bu kadar (mat bulursak daha iyisi). Kayıp: EN FAZLA.
+            let (score, bound) = match wdl {
+                1 => (TB_WIN - ply as i32, Bound::Lower),
+                -1 => (-TB_WIN + ply as i32, Bound::Upper),
+                _ => (0, Bound::Exact),
+            };
+            let usable = match bound {
+                Bound::Lower => score >= beta,
+                Bound::Upper => score <= alpha,
+                _ => true,
+            };
+            if usable {
+                // Kesin bilgi: aramadan daha güvenilir, yüksek derinlikle sakla.
+                self.tt.store(hash, (depth + 6).min(MAX_PLY as i32 - 1), score_to_tt(score, ply), bound, Move::NULL);
+                return score;
             }
         }
 
@@ -846,13 +883,14 @@ impl<'a> Searcher<'a> {
         let millis = self.start.elapsed().as_millis().max(1) as u64;
         let pv: Vec<String> = result.pv.iter().map(Move::to_string).collect();
         println!(
-            "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} time {} pv {}",
+            "info depth {} seldepth {} score {} nodes {} nps {} hashfull {} tbhits {} time {} pv {}",
             result.depth,
             self.seldepth,
             uci_score(result.score),
             self.nodes,
             self.nodes * 1000 / millis,
             self.tt.hashfull(),
+            self.tb_hits,
             millis,
             pv.join(" ")
         );
@@ -984,9 +1022,10 @@ fn pick_next(moves: &mut MoveList, scores: &mut [i32; 256], start: usize) {
 /// Mat puanları köke uzaklığa göredir. TT'ye kaydederken "bu düğümden matın
 /// uzaklığı"na çeviririz, çünkü aynı pozisyon başka bir derinlikte de görülebilir.
 fn score_to_tt(score: i32, ply: usize) -> i32 {
-    if score >= MATE_BOUND {
+    // Mat ve tablo kazancı puanları köke göre değil bu düğüme göre saklanır.
+    if score >= TB_WIN_BOUND {
         score + ply as i32
-    } else if score <= -MATE_BOUND {
+    } else if score <= -TB_WIN_BOUND {
         score - ply as i32
     } else {
         score
@@ -994,9 +1033,9 @@ fn score_to_tt(score: i32, ply: usize) -> i32 {
 }
 
 fn score_from_tt(score: i32, ply: usize) -> i32 {
-    if score >= MATE_BOUND {
+    if score >= TB_WIN_BOUND {
         score - ply as i32
-    } else if score <= -MATE_BOUND {
+    } else if score <= -TB_WIN_BOUND {
         score + ply as i32
     } else {
         score

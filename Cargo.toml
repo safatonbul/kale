@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+# Syzygy okuma kütüphanesi; third_party altındaki kopyada Windows/tablo tespiti düzeltmesi var.
+pyrrhic-rs = { path = "third_party/pyrrhic-rs" }
 
 # Motoru oynatırken ve ölçerken kullanılan derleme: en yüksek optimizasyon.
 [profile.release]

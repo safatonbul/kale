@@ -13,7 +13,8 @@
 
 use crate::board::Board;
 use crate::movegen::parse_move;
-use crate::search::{Limits, MAX_PLY, Searcher};
+use crate::search::{Limits, MAX_PLY, Searcher, TB_WIN};
+use crate::syzygy;
 use crate::tt::TranspositionTable;
 use crate::types::Color;
 use std::io::{self, BufRead};
@@ -80,6 +81,8 @@ pub fn run() {
                 println!("option name Threads type spin default 1 min 1 max {MAX_THREADS}");
                 println!("option name Ponder type check default false");
                 println!("option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max 5000");
+                // Oyun sonu tablolarının klasörü (birden fazlaysa ';' ile ayır). Boş = kapalı.
+                println!("option name SyzygyPath type string default <empty>");
                 println!("uciok");
             }
             "isready" => println!("readyok"),
@@ -150,6 +153,26 @@ impl Engine {
         // "go ponder": arayüz, bizim tahmin ettiğimiz rakip hamlesini tahtaya
         // oynatıp onu düşünmemizi ister. Süre bilgileri o hamle oynanmış gibi gelir.
         let ponder = args.contains(&"ponder");
+
+        // Kökte oyun sonu tablosu: tahtada az taş varsa doğru hamle tablodan okunur
+        // (kazançta 50 hamle kuralına takılmadan bitiren, kayıpta en uzun direnen).
+        // Aramaya gerek yok, hemen oyna. Sadece süreli oyunda: analizde ("go infinite")
+        // ve ponder'da arayüz aramanın sürmesini bekler, orada normal ara.
+        let timed = limits.soft_time.is_some() || limits.hard_time.is_some();
+        if timed
+            && !ponder
+            && let Some((mv, wdl)) = syzygy::probe_root(&self.board)
+        {
+            let score = match wdl {
+                1 => TB_WIN - 1,
+                -1 => -TB_WIN + 1,
+                _ => 0,
+            };
+            println!("info depth 1 score cp {score} nodes 0 tbhits 1 time 0 pv {mv}");
+            println!("bestmove {mv}");
+            return;
+        }
+
         self.pondering.store(ponder, Ordering::SeqCst);
         let pondering = Arc::clone(&self.pondering);
 
@@ -225,6 +248,8 @@ impl Engine {
         let value_at = args.iter().position(|&t| t == "value").unwrap_or(args.len());
         let name = args[name_at + 1..value_at.max(name_at + 1)].join(" ");
         let value = args.get(value_at + 1).and_then(|v| v.parse::<u64>().ok());
+        // Metin değerleri (klasör yolu) boşluk içerebilir: "value"dan sonraki her şey.
+        let text = args.get(value_at + 1..).map(|v| v.join(" ")).unwrap_or_default();
 
         match (name.to_lowercase().as_str(), value) {
             ("hash", Some(mb)) => {
@@ -238,6 +263,11 @@ impl Engine {
             // ayrıca bir şey yapmamıza gerek yok. Değer "true"/"false" olduğu için
             // yukarıdaki sayı ayrıştırması None verir.
             ("ponder", _) => {}
+            ("syzygypath", _) => match syzygy::init(&text) {
+                Ok(0) => println!("info string Oyun sonu tabloları kapalı"),
+                Ok(n) => println!("info string Oyun sonu tabloları yüklendi: {n} taşa kadar"),
+                Err(e) => println!("info string Oyun sonu tabloları yüklenemedi ({text}): {e}"),
+            },
             _ => println!("info string Bilinmeyen seçenek: {name}"),
         }
     }
