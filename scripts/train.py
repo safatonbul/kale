@@ -235,6 +235,9 @@ def main():
     # Öğrenme hızı kosinüs eğrisiyle azalır: başta büyük adımlar, sonda ince ayar.
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=total_steps, pct_start=0.05)
 
+    # Doğrulamada en iyi epoch'un ağı kaydedilir: ağ ezberlemeye başlarsa
+    # (eğitim kaybı düşerken doğrulama yükselirse) sonraki epoch'lar dosyayı bozmaz.
+    best_val, best_epoch = float("inf"), 0
     for epoch in range(1, args.epochs + 1):
         start = time.time()
         model.train()
@@ -259,10 +262,14 @@ def main():
                 batch_loss(model, data, val_idx[j : j + args.batch], args.lam, args.buckets).item()
                 for j in range(0, n_val, args.batch)
             ) / math.ceil(n_val / args.batch)
-        print(f"epoch {epoch:3d} | eğitim kaybı {total / steps_per_epoch:.6f} | doğrulama {val:.6f} | {time.time() - start:.1f} sn", flush=True)
-        export(model, args.out)
+        mark = ""
+        if val < best_val:
+            best_val, best_epoch = val, epoch
+            export(model, args.out)
+            mark = " *"
+        print(f"epoch {epoch:3d} | eğitim kaybı {total / steps_per_epoch:.6f} | doğrulama {val:.6f} | {time.time() - start:.1f} sn{mark}", flush=True)
 
-    print(f"Ağ kaydedildi: {args.out}")
+    print(f"Ağ kaydedildi: {args.out} (en iyi doğrulama {best_val:.6f}, epoch {best_epoch})")
 
 
 if __name__ == "__main__":
