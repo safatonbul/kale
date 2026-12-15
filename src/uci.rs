@@ -22,7 +22,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-const DEFAULT_HASH_MB: usize = 16;
+/// Aktarım tablosu boyutu. 16 MB, 3+2'de ilk hamlede bile %90 doluyordu:
+/// dolan tablo eski hesapları unutur. Günümüz bilgisayarında 256 MB önemsiz.
+const DEFAULT_HASH_MB: usize = 256;
 /// Arayüz ile motor arasındaki iletişim gecikmesi ve işletim sisteminin
 /// motoru geç çalıştırması için saatten ayrılan güvenlik payı (ms).
 const DEFAULT_MOVE_OVERHEAD_MS: u64 = 50;
@@ -33,6 +35,8 @@ struct Engine {
     history: Vec<u64>,
     tt: Arc<Mutex<TranspositionTable>>,
     stop: Arc<AtomicBool>,
+    /// Ponder araması sürerken true; "ponderhit" gelince false olur.
+    pondering: Arc<AtomicBool>,
     search_thread: Option<JoinHandle<()>>,
     move_overhead: u64,
 }
@@ -44,6 +48,7 @@ impl Engine {
             history: Vec::new(),
             tt: Arc::new(Mutex::new(TranspositionTable::new(hash_mb))),
             stop: Arc::new(AtomicBool::new(false)),
+            pondering: Arc::new(AtomicBool::new(false)),
             search_thread: None,
             move_overhead: DEFAULT_MOVE_OVERHEAD_MS,
         }
@@ -66,6 +71,8 @@ pub fn run() {
                 println!("id name Kale {}", env!("CARGO_PKG_VERSION"));
                 println!("id author Safa");
                 println!("option name Hash type spin default {DEFAULT_HASH_MB} min 1 max 8192");
+                // Arayüzler ponder'ı ancak motor bu seçeneği bildirirse açar.
+                println!("option name Ponder type check default false");
                 println!("option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max 5000");
                 println!("uciok");
             }
@@ -82,6 +89,9 @@ pub fn run() {
             }
             "go" => engine.go(args),
             "stop" => engine.stop_search(),
+            // Ponder tahmini tuttu: rakip beklediğimiz hamleyi oynadı. Arama
+            // kesilmez, kaldığı yerden devam eder; sadece saat artık işliyor.
+            "ponderhit" => engine.pondering.store(false, Ordering::SeqCst),
             "setoption" => {
                 engine.stop_search();
                 engine.set_option(args);
@@ -129,6 +139,11 @@ impl Engine {
         self.stop_search();
         let limits = parse_go(args, self.board.side_to_move(), self.move_overhead);
         self.stop.store(false, Ordering::SeqCst);
+        // "go ponder": arayüz, bizim tahmin ettiğimiz rakip hamlesini tahtaya
+        // oynatıp onu düşünmemizi ister. Süre bilgileri o hamle oynanmış gibi gelir.
+        let ponder = args.contains(&"ponder");
+        self.pondering.store(ponder, Ordering::SeqCst);
+        let pondering = Arc::clone(&self.pondering);
 
         let board = self.board;
         let history = self.history.clone();
@@ -141,8 +156,21 @@ impl Engine {
             .spawn(move || {
                 let mut tt = tt.lock().unwrap();
                 let mut searcher = Searcher::new(&mut tt, &stop, limits, history);
+                if ponder {
+                    searcher.set_ponder(&pondering);
+                }
                 let result = searcher.search(&board);
-                println!("bestmove {}", result.best_move);
+                // Kural: ponder sırasında arama kendiliğinden bitse bile (ör. mat
+                // bulundu) bestmove ancak "ponderhit" ya da "stop" geldikten sonra yazılır.
+                while pondering.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Ana varyantın ikinci hamlesi: rakibin vermesini beklediğimiz cevap.
+                // Arayüz ponder açıksa bu pozisyonu bize kendi süresinde düşündürür.
+                match result.pv.get(1) {
+                    Some(reply) => println!("bestmove {} ponder {}", result.best_move, reply),
+                    None => println!("bestmove {}", result.best_move),
+                }
             })
             .expect("arama iş parçacığı başlatılamadı");
         self.search_thread = Some(thread);
@@ -169,6 +197,10 @@ impl Engine {
                 *self.tt.lock().unwrap() = TranspositionTable::new((mb as usize).clamp(1, 8192));
             }
             ("move overhead", Some(ms)) => self.move_overhead = ms.min(5000),
+            // Ponder'ı arayüz yönetir ("go ponder" gönderip göndermemek); bizim
+            // ayrıca bir şey yapmamıza gerek yok. Değer "true"/"false" olduğu için
+            // yukarıdaki sayı ayrıştırması None verir.
+            ("ponder", _) => {}
             _ => println!("info string Bilinmeyen seçenek: {name}"),
         }
     }
@@ -206,11 +238,11 @@ fn parse_go(args: &[&str], side: Color, move_overhead: u64) -> Limits {
         limits.soft_time = Some(t);
         limits.hard_time = Some(t);
     } else if let Some(ms) = time {
-        // Basit zaman yönetimi: kalan süreyi kalan hamle sayısına (bilinmiyorsa
-        // ~25 varsay) böl, artırımın yarısını ekle. Bu "hedef" süre (soft).
+        // Kalan süreyi kalan hamle sayısına (bilinmiyorsa ~25 varsay) böl,
+        // artırımın yarısını ekle. Bu temel "hedef" süre (soft); arama bunu
+        // pozisyonun zorluğuna göre küçültür ya da büyütür (Searcher::time_scale).
         // Artırımın tamamını harcamamak saatte yedek süre biriktirir.
-        // Zor pozisyonda hedef aşılabilir, ama asla "hard" sınırı aşılmaz;
-        // o da kalan sürenin yarısını geçmez.
+        // Hiçbir durumda "hard" sınırı aşılmaz; o da kalan sürenin yarısını geçmez.
         let available = ms.saturating_sub(move_overhead).max(1);
         let moves_left = moves_to_go.unwrap_or(25).clamp(1, 50);
         let hard = (available / 2).max(1);

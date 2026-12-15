@@ -41,6 +41,14 @@ pub const MAX_PLY: usize = 128;
 /// Mutlak değeri bunun üstündeki puanlar "mat" demektir.
 const MATE_BOUND: i32 = MATE - MAX_PLY as i32;
 
+/// Zaman çarpanı bu derinlikten itibaren kullanılır; sığ derinliklerde en iyi
+/// hamle ve puan henüz çok oynak, onlara güvenmek yanıltır.
+const TM_MIN_DEPTH: u32 = 6;
+/// En iyi hamle değişse de puan bu kadar (santipiyon) yakınsa hamleler eşdeğer sayılır.
+const TM_EQUAL_MOVES_MARGIN: i32 = 10;
+/// Hedef sürenin bu oranı geçildiyse yeni derinliğe başlanmaz.
+const TM_NEXT_DEPTH_RATIO: f64 = 0.5;
+
 /// Aramanın ne zaman duracağı.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -95,6 +103,14 @@ pub struct Searcher<'a> {
     /// NNUE accumulator yığını: accumulators[ply] o derinlikteki pozisyonun.
     /// Her çocuk pozisyonunki ebeveyninkinden güncellenerek hesaplanır.
     accumulators: Box<[Accumulator; MAX_PLY + 1]>,
+    /// Kökteki her hamlenin alt ağacına harcanan düğüm sayısı ([kaynak][hedef]).
+    /// Zaman yönetimi bunu "en iyi hamle ne kadar tartışmasız?" diye okur.
+    root_move_nodes: Box<[[u64; 64]; 64]>,
+    /// Ponder: rakibin süresinde düşünürken `true`. Bu sırada saat işlemez;
+    /// arayüz "ponderhit" deyince (tahmin tuttu) `false` olur ve saat o andan başlar.
+    ponder: Option<&'a AtomicBool>,
+    /// Süre ölçümünün başladığı an: normalde aramanın başı, ponder'da ponderhit anı.
+    clock_start: Instant,
     /// UCI "info" satırlarını yazdır.
     pub print_info: bool,
 }
@@ -121,15 +137,53 @@ impl<'a> Searcher<'a> {
             pv: Box::new([[Move::NULL; MAX_PLY]; MAX_PLY]),
             pv_len: [0; MAX_PLY],
             accumulators: vec![[[0; nnue::HIDDEN]; 2]; MAX_PLY + 1].try_into().unwrap(),
+            root_move_nodes: Box::new([[0; 64]; 64]),
+            ponder: None,
+            clock_start: Instant::now(),
             print_info: true,
+        }
+    }
+
+    /// Bu aramayı ponder araması yap: `flag` true kaldıkça süre sınırları uygulanmaz.
+    pub fn set_ponder(&mut self, flag: &'a AtomicBool) {
+        self.ponder = Some(flag);
+    }
+
+    /// Hâlâ rakibin süresinde mi düşünüyoruz? Ponderhit ilk fark edildiğinde
+    /// saati o andan başlatır: arayüzün saati de o an işlemeye başladı.
+    ///
+    /// İki ayrı ölçü var:
+    /// - "Yeterince düşündüm mü?" (soft hedef): toplam düşünme süresiyle,
+    ///   ponder dahil (`start`). Rakip uzun düşündüyse biz de o kadar hesap yaptık.
+    /// - "Saatim bitiyor mu?" (hard sınır): sadece ponderhit'ten beri (`clock_start`).
+    fn pondering(&mut self) -> bool {
+        match self.ponder {
+            Some(flag) if flag.load(Ordering::Relaxed) => true,
+            Some(_) => {
+                self.ponder = None;
+                self.clock_start = Instant::now();
+                // Rakip o kadar uzun düşündü ki temel hedefi zaten geçtik: süren
+                // derinliği beklemeden, son tamamlanan derinliğin hamlesini hemen oyna.
+                if self.limits.soft_time.is_some_and(|soft| self.start.elapsed() >= soft) {
+                    self.stopped = true;
+                }
+                false
+            }
+            None => false,
         }
     }
 
     /// Iterative deepening: derinliği birer birer artırarak ara.
     pub fn search(&mut self, board: &Board) -> SearchResult {
         self.start = Instant::now();
+        self.clock_start = self.start;
+        // Tek yasal hamle varsa düşünecek bir şey yok (süreli oyunda hemen oyna).
+        let only_move = legal_moves(board).len() == 1;
         self.accumulators[0] = nnue::refresh(board);
         let mut result = SearchResult { best_move: Move::NULL, score: 0, depth: 0, nodes: 0, pv: Vec::new() };
+        self.root_move_nodes.iter_mut().for_each(|row| row.fill(0));
+        // Zaman yönetimi için: en iyi hamle kaç derinliktir aynı?
+        let mut stability = 0usize;
 
         for depth in 1..=self.limits.depth.max(1) {
             self.root_depth = depth;
@@ -141,8 +195,20 @@ impl<'a> Searcher<'a> {
                 break;
             }
 
+            let previous_best = result.best_move;
+            let previous_score = result.score;
             result.pv = self.pv[0][..self.pv_len[0]].to_vec();
             result.best_move = result.pv.first().copied().unwrap_or(Move::NULL);
+            stability = if result.best_move == previous_best {
+                stability + 1
+            } else if (score - previous_score).abs() <= TM_EQUAL_MOVES_MARGIN {
+                // Fikir değişti ama puan neredeyse aynı: iki hamle eşdeğer, pozisyon
+                // zor değil (oyun sonunda şahı e3'e ya da f3'e götürmek gibi).
+                // Kararlılığı sıfırlama, sadece artırma.
+                stability
+            } else {
+                0
+            };
             result.score = score;
             result.depth = depth;
             if self.print_info {
@@ -152,8 +218,27 @@ impl<'a> Searcher<'a> {
             if result.best_move == Move::NULL {
                 break; // Yasal hamle yok (mat ya da pat).
             }
-            if self.limits.soft_time.is_some_and(|soft| self.start.elapsed() >= soft) {
-                break;
+            if self.pondering() {
+                continue; // Rakibin süresi: saat bizim değil, durmadan devam.
+            }
+            if self.limits.soft_time.is_some() && (only_move || score >= MATE_BOUND) {
+                break; // Tek hamle ya da mat bulundu: daha fazla düşünmenin anlamı yok.
+            }
+            if let Some(soft) = self.limits.soft_time {
+                let scale = if depth >= TM_MIN_DEPTH {
+                    self.time_scale(result.best_move, stability, previous_score, score)
+                } else {
+                    1.0
+                };
+                // Ölçeklenmiş hedef, hard sınırı geçemez (zaten orada kesilirdi).
+                let target = soft.mul_f64(scale).min(self.limits.hard_time.unwrap_or(Duration::MAX));
+                // Bir sonraki derinlik genelde şimdiye kadarki toplam kadar ya da
+                // daha uzun sürer. Hedefin yarısı geçildiyse yeni derinlik hedefi
+                // aşar, büyük ihtimalle hard sınırda yarıda kesilir ve emek boşa
+                // gider: hiç başlamayıp hemen oyna.
+                if self.start.elapsed() >= target.mul_f64(TM_NEXT_DEPTH_RATIO) {
+                    break;
+                }
             }
             if self.limits.soft_nodes.is_some_and(|soft| self.nodes >= soft) {
                 break;
@@ -166,6 +251,35 @@ impl<'a> Searcher<'a> {
         }
         result.nodes = self.nodes;
         result
+    }
+
+    /// Pozisyonun "zorluğuna" göre hedef süre çarpanı. Üç işaret:
+    ///
+    /// 1. Kararlılık: en iyi hamle derinlikler boyunca aynı kaldıysa motor
+    ///    emindir, erken oynayabilir. Sürekli fikir değiştiriyorsa pozisyon zordur.
+    /// 2. Düğüm payı: aramanın büyük kısmı en iyi hamleye gittiyse (diğerleri
+    ///    çabucak çürütüldüyse) hamle tartışmasızdır. Pay düşükse birkaç hamle
+    ///    yarışıyor demektir: daha çok düşün.
+    /// 3. Puan düşüşü: derinlik artınca puan kötüleştiyse motor yeni bir tehlike
+    ///    görmüştür; çözmek için ek süre ver.
+    ///
+    /// 4. Açık üstünlük: kazanç belliyse (+3'ten yukarısı) daha az süre yeter.
+    ///    Kaybederken kısmıyoruz: orada süre kurtuluş yolu bulmaya yarayabilir.
+    ///
+    /// Hepsi çarpılır: kolay pozisyonda ~0.4x, çok karmaşıkta ~3x hedef süre.
+    fn time_scale(&self, best: Move, stability: usize, previous_score: i32, score: i32) -> f64 {
+        let score_drop = previous_score - score;
+        const STABILITY: [f64; 5] = [2.0, 1.4, 1.1, 0.9, 0.8];
+        let stability_scale = STABILITY[stability.min(STABILITY.len() - 1)];
+
+        let best_nodes = self.root_move_nodes[best.from().index()][best.to().index()];
+        let fraction = best_nodes as f64 / self.nodes.max(1) as f64;
+        let nodes_scale = (1.5 - fraction) * 1.35;
+
+        let drop_scale = (1.0 + score_drop as f64 / 100.0).clamp(0.85, 1.5);
+        // +3'te 1.0, +7 ve yukarısında 0.6.
+        let winning_scale = (1.0 - (score - 300) as f64 / 1000.0).clamp(0.6, 1.0);
+        stability_scale * nodes_scale * drop_scale * winning_scale
     }
 
     /// Aspiration windows: bir önceki derinliğin puanı genelde bu derinlikte de
@@ -347,6 +461,7 @@ impl<'a> Searcher<'a> {
             }
 
             self.update_accumulator(board, &child, ply);
+            let nodes_before = self.nodes;
             let new_depth = depth - 1;
             let score = if legal == 1 {
                 -self.negamax(&child, new_depth, -beta, -alpha, ply + 1)
@@ -382,6 +497,9 @@ impl<'a> Searcher<'a> {
             if self.stopped {
                 self.positions.pop();
                 return 0;
+            }
+            if ply == 0 {
+                self.root_move_nodes[mv.from().index()][mv.to().index()] += self.nodes - nodes_before;
             }
 
             if score > best_score {
@@ -549,7 +667,8 @@ impl<'a> Searcher<'a> {
     #[inline]
     fn should_stop(&mut self) -> bool {
         if !self.stopped && self.root_depth > 1 && self.nodes & 2047 == 0 {
-            let out_of_time = self.limits.hard_time.is_some_and(|hard| self.start.elapsed() >= hard);
+            let out_of_time = !self.pondering()
+                && self.limits.hard_time.is_some_and(|hard| self.clock_start.elapsed() >= hard);
             let out_of_nodes = self.limits.hard_nodes.is_some_and(|hard| self.nodes >= hard);
             if out_of_time || out_of_nodes || self.stop.load(Ordering::Relaxed) {
                 self.stopped = true;
