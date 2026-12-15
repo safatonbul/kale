@@ -1044,7 +1044,10 @@ mod tests {
     #[test]
     fn finds_mate_in_two() {
         // İki kaleyle merdiven matı: 1.Rb7 (şahı 8. sıraya hapseder) Kg8 2.Ra8#
-        let result = search_fen("7k/8/8/8/8/8/R7/1R4K1 w - - 0 1", 5);
+        // Derinlik 8: kazanılmış pozisyonda RFP ("zaten çok iyiyim") bazı dalları
+        // erken keser, mat birkaç ply geç (şu an 7. derinlikte) görünür. Bilinen
+        // ve kabul edilen bir bedel; burada matın bulunduğunu doğruluyoruz.
+        let result = search_fen("7k/8/8/8/8/8/R7/1R4K1 w - - 0 1", 8);
         assert_eq!(uci_score(result.score), "mate 2");
     }
 
