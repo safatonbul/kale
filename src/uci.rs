@@ -104,6 +104,8 @@ pub fn run() {
             }
             // Hata ayıklama için: tahtayı göster.
             "d" => println!("{}", engine.board),
+            // Hata ayıklama için: aramasız ağ puanı (sırası gelenin gözünden, santipiyon).
+            "eval" => println!("{}", crate::nnue::evaluate(&engine.board)),
             "quit" => {
                 engine.stop_search();
                 return;

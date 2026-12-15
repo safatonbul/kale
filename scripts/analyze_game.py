@@ -6,7 +6,7 @@ Kale'nin oynadığı her pozisyonda iki motor da aynı süreyle düşünür. Sü
   kayıp : Kale'nin hamlesi SF'ye göre kaç piyon kaybettirdi (hamleden önceki
           ve sonraki SF puanı farkı). Büyük kayıp = hatalı hamle.
 
-Kullanım: python scripts/analyze_game.py <oyun.pgn> <stockfish.exe> [saniye]
+Kullanım: python scripts/analyze_game.py <oyun.pgn> <stockfish.exe> [saniye] [kale.exe]
 """
 import os
 import sys
@@ -16,13 +16,15 @@ import chess.pgn
 
 pgn_path, sf_path = sys.argv[1], sys.argv[2]
 seconds = float(sys.argv[3]) if len(sys.argv) > 3 else 1.0
+kale_path = sys.argv[4] if len(sys.argv) > 4 else "target/release/kale.exe"
 
 game = chess.pgn.read_game(open(pgn_path, encoding="utf-8"))
-kale_color = chess.BLACK if "Kale" in game.headers.get("Black", "") else chess.WHITE
+# Kale'nin rengi: adında "Stockfish" geçmeyen taraf.
+kale_color = chess.WHITE if "stockfish" in game.headers.get("Black", "").lower() else chess.BLACK
 
 sf = chess.engine.SimpleEngine.popen_uci(sf_path)
 sf.configure({"Threads": 4, "Hash": 256})
-kale = chess.engine.SimpleEngine.popen_uci(os.path.abspath("target/release/kale.exe"))
+kale = chess.engine.SimpleEngine.popen_uci(os.path.abspath(kale_path))
 kale.configure({"Hash": 256})
 limit = chess.engine.Limit(time=seconds)
 
