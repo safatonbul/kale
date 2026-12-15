@@ -523,6 +523,7 @@ impl<'a> Searcher<'a> {
         let mut quiets_tried = MoveList::new();
         // LMP: sığ derinlikte bu kadar hamle denendikten sonra sessiz hamleler atlanır.
         let lmp_limit = (LMP_BASE + depth * depth) as usize / if improving { 1 } else { 2 };
+        let mut skip_quiets = false;
 
         self.positions.push(hash);
         for i in 0..moves.len() {
@@ -536,6 +537,17 @@ impl<'a> Searcher<'a> {
             // En az bir hamle mat olmayan bir sonuç verdikten sonra: yoksa mat/pat
             // tespiti ya da tek kurtarıcı hamle kaçabilir.
             if ply > 0 && best_score > -MATE_BOUND && !in_check {
+                if is_quiet(mv) {
+                    if skip_quiets {
+                        continue;
+                    }
+                    // Late Move Pruning: sıralama iyi; listenin bu kadar gerisindeki
+                    // sessiz hamlelerin sığ derinlikte bir şey değiştirmesi beklenmez.
+                    if !pv_node && depth <= LMP_MAX_DEPTH && legal >= lmp_limit {
+                        skip_quiets = true;
+                        continue;
+                    }
+                }
                 // SEE budaması: sığ derinlikte taş kaybettiren hamleler (sessiz hamle
                 // taşını korunmasız kareye götürüyor ya da kötü bir alış) atlanır.
                 // Eşik derinlikle gevşer: derin aramada fedaları da görmek isteriz.
@@ -554,22 +566,6 @@ impl<'a> Searcher<'a> {
             }
             legal += 1;
             let gives_check = child.in_check();
-
-            // Late Move Pruning: sıralama iyi; listenin bu kadar gerisindeki sessiz
-            // hamlelerin sığ derinlikte bir şey değiştirmesi beklenmez. Şah çeken
-            // hamleler hariç: sessiz ama mat eden bir hamle (ör. merdiven matında
-            // Ra8#) sıralamada geride kalabilir, onu asla budamamalıyız.
-            if ply > 0
-                && !pv_node
-                && !in_check
-                && !gives_check
-                && is_quiet(mv)
-                && best_score > -MATE_BOUND
-                && depth <= LMP_MAX_DEPTH
-                && legal > lmp_limit
-            {
-                continue;
-            }
 
             // Futility pruning: Sığ derinlikte, ilk izlenimimiz alpha'nın çok
             // altındaysa, sessiz bir hamlenin (taş almıyor, şah çekmiyor) aradaki
