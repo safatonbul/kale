@@ -89,10 +89,10 @@ fn run_bench(args: &[String]) {
     let mut total_nodes = 0;
     for fen in BENCH_FENS {
         let board = Board::from_fen(fen).expect("bench FEN'i geçerli olmalı");
-        let mut tt = TranspositionTable::new(16);
+        let tt = TranspositionTable::new(16);
         let stop = AtomicBool::new(false);
         let limits = Limits { depth, ..Limits::default() };
-        let mut searcher = Searcher::new(&mut tt, &stop, limits, Vec::new());
+        let mut searcher = Searcher::new(&tt, &stop, limits, Vec::new());
         searcher.print_info = false;
         let result = searcher.search(&board);
         println!("{:>10} düğüm  en iyi: {:<6} {}", result.nodes, result.best_move.to_string(), fen);

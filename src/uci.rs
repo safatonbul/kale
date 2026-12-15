@@ -18,7 +18,7 @@ use crate::tt::TranspositionTable;
 use crate::types::Color;
 use std::io::{self, BufRead};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -28,12 +28,16 @@ const DEFAULT_HASH_MB: usize = 256;
 /// Arayüz ile motor arasındaki iletişim gecikmesi ve işletim sisteminin
 /// motoru geç çalıştırması için saatten ayrılan güvenlik payı (ms).
 const DEFAULT_MOVE_OVERHEAD_MS: u64 = 50;
+const MAX_THREADS: usize = 256;
 
 struct Engine {
     board: Board,
     /// Oyunda şimdiye kadar geçilen pozisyonlar (tekrar kuralı için).
     history: Vec<u64>,
-    tt: Arc<Mutex<TranspositionTable>>,
+    /// Tüm arama iş parçacıklarının paylaştığı tablo (kilitsiz, bkz. tt.rs).
+    tt: Arc<TranspositionTable>,
+    /// Arama iş parçacığı sayısı (Lazy SMP).
+    threads: usize,
     stop: Arc<AtomicBool>,
     /// Ponder araması sürerken true; "ponderhit" gelince false olur.
     pondering: Arc<AtomicBool>,
@@ -46,7 +50,8 @@ impl Engine {
         Engine {
             board: Board::startpos(),
             history: Vec::new(),
-            tt: Arc::new(Mutex::new(TranspositionTable::new(hash_mb))),
+            tt: Arc::new(TranspositionTable::new(hash_mb)),
+            threads: 1,
             stop: Arc::new(AtomicBool::new(false)),
             pondering: Arc::new(AtomicBool::new(false)),
             search_thread: None,
@@ -72,6 +77,7 @@ pub fn run() {
                 println!("id author Safa");
                 println!("option name Hash type spin default {DEFAULT_HASH_MB} min 1 max 8192");
                 // Arayüzler ponder'ı ancak motor bu seçeneği bildirirse açar.
+                println!("option name Threads type spin default 1 min 1 max {MAX_THREADS}");
                 println!("option name Ponder type check default false");
                 println!("option name Move Overhead type spin default {DEFAULT_MOVE_OVERHEAD_MS} min 0 max 5000");
                 println!("uciok");
@@ -79,7 +85,7 @@ pub fn run() {
             "isready" => println!("readyok"),
             "ucinewgame" => {
                 engine.stop_search();
-                engine.tt.lock().unwrap().clear();
+                engine.tt.clear();
             }
             "position" => {
                 engine.stop_search();
@@ -149,28 +155,54 @@ impl Engine {
         let history = self.history.clone();
         let tt = Arc::clone(&self.tt);
         let stop = Arc::clone(&self.stop);
+        let threads = self.threads;
 
-        // Derin özyineleme için geniş yığın (stack) alanı.
+        // Lazy SMP: aynı arama `threads` iş parçacığında aynı anda yapılır, hepsi
+        // aynı TT'yi paylaşır. Birinin bulduğu sonuçları ötekiler tablodan okur ve
+        // kendi aramalarında o dalları atlar; iş parçacıkları zamanlamadaki küçük
+        // farklar yüzünden ağacın farklı yerlerine bakar ve birbirini besler.
+        // Ana iş parçacığı (0) zamanı yönetir, bilgi yazar ve hamleyi verir;
+        // yardımcılar sessizce arar ve ana iş parçacığı bitince durdurulur.
         let thread = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
-                let mut tt = tt.lock().unwrap();
-                let mut searcher = Searcher::new(&mut tt, &stop, limits, history);
-                if ponder {
-                    searcher.set_ponder(&pondering);
-                }
-                let result = searcher.search(&board);
-                // Kural: ponder sırasında arama kendiliğinden bitse bile (ör. mat
-                // bulundu) bestmove ancak "ponderhit" ya da "stop" geldikten sonra yazılır.
-                while pondering.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                // Ana varyantın ikinci hamlesi: rakibin vermesini beklediğimiz cevap.
-                // Arayüz ponder açıksa bu pozisyonu bize kendi süresinde düşündürür.
-                match result.pv.get(1) {
-                    Some(reply) => println!("bestmove {} ponder {}", result.best_move, reply),
-                    None => println!("bestmove {}", result.best_move),
-                }
+                // Yardımcıların durma bayrağı ayrı: ana iş parçacığı bitince onları
+                // durdururuz, ama dışarıdan gelen "stop" da hepsini durdurmalı.
+                let helpers_stop = AtomicBool::new(false);
+                std::thread::scope(|scope| {
+                    for _ in 1..threads {
+                        let (board, history, tt, stop, helpers_stop) = (board, history.clone(), &*tt, &*stop, &helpers_stop);
+                        std::thread::Builder::new()
+                            .stack_size(16 * 1024 * 1024)
+                            .spawn_scoped(scope, move || {
+                                // Sınırsız arama; ana iş parçacığı bitince bayrakla durur.
+                                let limits = Limits::default();
+                                let mut searcher = Searcher::new(tt, helpers_stop, limits, history);
+                                searcher.set_external_stop(stop);
+                                searcher.print_info = false;
+                                searcher.search(&board);
+                            })
+                            .expect("yardımcı iş parçacığı başlatılamadı");
+                    }
+
+                    let mut searcher = Searcher::new(&tt, &stop, limits, history);
+                    if ponder {
+                        searcher.set_ponder(&pondering);
+                    }
+                    let result = searcher.search(&board);
+                    // Kural: ponder sırasında arama kendiliğinden bitse bile (ör. mat
+                    // bulundu) bestmove ancak "ponderhit" ya da "stop" geldikten sonra yazılır.
+                    while pondering.load(Ordering::SeqCst) && !stop.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    helpers_stop.store(true, Ordering::SeqCst);
+                    // Ana varyantın ikinci hamlesi: rakibin vermesini beklediğimiz cevap.
+                    // Arayüz ponder açıksa bu pozisyonu bize kendi süresinde düşündürür.
+                    match result.pv.get(1) {
+                        Some(reply) => println!("bestmove {} ponder {}", result.best_move, reply),
+                        None => println!("bestmove {}", result.best_move),
+                    }
+                });
             })
             .expect("arama iş parçacığı başlatılamadı");
         self.search_thread = Some(thread);
@@ -194,7 +226,10 @@ impl Engine {
 
         match (name.to_lowercase().as_str(), value) {
             ("hash", Some(mb)) => {
-                *self.tt.lock().unwrap() = TranspositionTable::new((mb as usize).clamp(1, 8192));
+                self.tt = Arc::new(TranspositionTable::new((mb as usize).clamp(1, 8192)));
+            }
+            ("threads", Some(n)) => {
+                self.threads = (n as usize).clamp(1, MAX_THREADS);
             }
             ("move overhead", Some(ms)) => self.move_overhead = ms.min(5000),
             // Ponder'ı arayüz yönetir ("go ponder" gönderip göndermemek); bizim

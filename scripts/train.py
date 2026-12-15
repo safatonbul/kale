@@ -55,15 +55,25 @@ class Net(nn.Module):
         return self.out(torch.cat([a, b], dim=1))
 
 
-def load(path, device):
-    raw = np.fromfile(path, dtype=np.uint8)
-    n = raw.size // RECORD_SIZE
-    raw = raw[: n * RECORD_SIZE].reshape(n, RECORD_SIZE)
-    squares = torch.from_numpy(raw[:, 0:32].copy()).to(device)
-    pieces = torch.from_numpy(raw[:, 32:64].copy()).to(device)
-    score = torch.from_numpy(raw[:, 64:66].copy().view(np.int16).reshape(n).astype(np.float32)).to(device)
-    result = torch.from_numpy(raw[:, 66].astype(np.float32) / 2.0).to(device)
-    stm = torch.from_numpy(raw[:, 67].astype(np.int64)).to(device)
+def load(paths, device):
+    """Bir ya da birden çok veri dosyasını ekran kartına yükler.
+
+    Veri ekran kartında sıkıştırılmış halde (pozisyon başına 68 bayt) durur;
+    ondalıklı sayılara her mini-batch'te çevrilir. 80 milyon pozisyon ~5.4 GB:
+    8 GB'lık kartta model ve ara hesaplara da yer kalır.
+    """
+    parts = []
+    for path in paths:
+        raw = np.fromfile(path, dtype=np.uint8)
+        n = raw.size // RECORD_SIZE
+        parts.append(raw[: n * RECORD_SIZE].reshape(n, RECORD_SIZE))
+    raw = np.concatenate(parts) if len(parts) > 1 else parts[0]
+    n = raw.shape[0]
+    squares = torch.from_numpy(np.ascontiguousarray(raw[:, 0:32])).to(device)
+    pieces = torch.from_numpy(np.ascontiguousarray(raw[:, 32:64])).to(device)
+    score = torch.from_numpy(raw[:, 64:66].copy().view(np.int16).reshape(n)).to(device)
+    result = torch.from_numpy(np.ascontiguousarray(raw[:, 66])).to(device)
+    stm = torch.from_numpy(np.ascontiguousarray(raw[:, 67])).to(device)
     return squares, pieces, score, result, stm
 
 
@@ -87,6 +97,9 @@ def features(squares, pieces, perspective):
 
 def batch_loss(model, data, idx, lam):
     squares, pieces, score, result, stm = (t[idx] for t in data)
+    score = score.float()
+    result = result.float() / 2.0
+    stm = stm.long()
     x_stm = features(squares, pieces, stm)
     x_nstm = features(squares, pieces, 1 - stm)
     # Veride puan ve sonuç beyaz açısından; ağ sırası gelen açısından tahmin ediyor.
@@ -116,7 +129,7 @@ def export(model, path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", required=True)
+    ap.add_argument("--data", required=True, nargs="+", help="bir ya da birden çok .bin dosyası")
     ap.add_argument("--out", required=True)
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--epochs", type=int, default=40)

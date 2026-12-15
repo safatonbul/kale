@@ -21,6 +21,18 @@ impl Move {
     /// "Hamle yok" anlamında özel değer.
     pub const NULL: Move = Move(0);
 
+    /// Hamlenin 16 bitlik ham hali (TT'de sıkıştırılmış saklamak için).
+    #[inline]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    /// `raw` ile alınmış değerden hamleyi geri kurar.
+    #[inline]
+    pub const fn from_raw(raw: u16) -> Move {
+        Move(raw)
+    }
+
     // Bayraklar. Dikkat: bit 2 (değer 4) "taş alınıyor", bit 3 (değer 8)
     // "terfi" demek. Bu sayede is_capture / is_promotion tek bit kontrolüdür.
     pub const QUIET: u16 = 0;

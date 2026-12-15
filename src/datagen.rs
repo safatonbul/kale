@@ -68,11 +68,11 @@ pub fn run(games: u64, threads: usize, nodes: u64, path: &str) {
                     let seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64
                         ^ (id as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                     let mut rng = Rng::new(seed | 1);
-                    let mut tt = TranspositionTable::new(16);
+                    let tt = TranspositionTable::new(16);
                     while next_game.fetch_add(1, Ordering::Relaxed) < games {
                         // Rastgele açılış çok dengesizse yeni oyun dene.
                         let record = loop {
-                            if let Some(r) = play_game(&mut rng, &mut tt, nodes) {
+                            if let Some(r) = play_game(&mut rng, &tt, nodes) {
                                 break r;
                             }
                         };
@@ -122,7 +122,7 @@ pub fn run(games: u64, threads: usize, nodes: u64, path: &str) {
 }
 
 /// Bir oyun oynar. Açılış fazla dengesiz çıkarsa `None`.
-fn play_game(rng: &mut Rng, tt: &mut TranspositionTable, nodes: u64) -> Option<GameRecord> {
+fn play_game(rng: &mut Rng, tt: &TranspositionTable, nodes: u64) -> Option<GameRecord> {
     let mut board = Board::startpos();
     let mut history: Vec<u64> = Vec::new();
 

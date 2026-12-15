@@ -80,7 +80,7 @@ pub struct SearchResult {
 }
 
 pub struct Searcher<'a> {
-    tt: &'a mut TranspositionTable,
+    tt: &'a TranspositionTable,
     /// Dışarıdan (UCI "stop" komutuyla) aramayı durdurmak için.
     stop: &'a AtomicBool,
     limits: Limits,
@@ -109,6 +109,9 @@ pub struct Searcher<'a> {
     /// Ponder: rakibin süresinde düşünürken `true`. Bu sırada saat işlemez;
     /// arayüz "ponderhit" deyince (tahmin tuttu) `false` olur ve saat o andan başlar.
     ponder: Option<&'a AtomicBool>,
+    /// Lazy SMP yardımcıları için ikinci durma bayrağı: arayüzden gelen "stop".
+    /// (Asıl `stop` bayrağı yardımcılarda "ana iş parçacığı bitti" demek.)
+    external_stop: Option<&'a AtomicBool>,
     /// Süre ölçümünün başladığı an: normalde aramanın başı, ponder'da ponderhit anı.
     clock_start: Instant,
     /// UCI "info" satırlarını yazdır.
@@ -117,7 +120,7 @@ pub struct Searcher<'a> {
 
 impl<'a> Searcher<'a> {
     pub fn new(
-        tt: &'a mut TranspositionTable,
+        tt: &'a TranspositionTable,
         stop: &'a AtomicBool,
         limits: Limits,
         game_history: Vec<u64>,
@@ -139,9 +142,15 @@ impl<'a> Searcher<'a> {
             accumulators: vec![[[0; nnue::HIDDEN]; 2]; MAX_PLY + 1].try_into().unwrap(),
             root_move_nodes: Box::new([[0; 64]; 64]),
             ponder: None,
+            external_stop: None,
             clock_start: Instant::now(),
             print_info: true,
         }
+    }
+
+    /// İkinci bir durma bayrağı ekle (Lazy SMP yardımcıları için).
+    pub fn set_external_stop(&mut self, flag: &'a AtomicBool) {
+        self.external_stop = Some(flag);
     }
 
     /// Bu aramayı ponder araması yap: `flag` true kaldıkça süre sınırları uygulanmaz.
@@ -670,7 +679,8 @@ impl<'a> Searcher<'a> {
             let out_of_time = !self.pondering()
                 && self.limits.hard_time.is_some_and(|hard| self.clock_start.elapsed() >= hard);
             let out_of_nodes = self.limits.hard_nodes.is_some_and(|hard| self.nodes >= hard);
-            if out_of_time || out_of_nodes || self.stop.load(Ordering::Relaxed) {
+            let external = self.external_stop.is_some_and(|flag| flag.load(Ordering::Relaxed));
+            if out_of_time || out_of_nodes || external || self.stop.load(Ordering::Relaxed) {
                 self.stopped = true;
             }
         }
@@ -835,10 +845,10 @@ mod tests {
 
     fn search_fen(fen: &str, depth: u32) -> SearchResult {
         let board = Board::from_fen(fen).unwrap();
-        let mut tt = TranspositionTable::new(16);
+        let tt = TranspositionTable::new(16);
         let stop = AtomicBool::new(false);
         let limits = Limits { depth, ..Limits::default() };
-        let mut searcher = Searcher::new(&mut tt, &stop, limits, Vec::new());
+        let mut searcher = Searcher::new(&tt, &stop, limits, Vec::new());
         searcher.print_info = false;
         searcher.search(&board)
     }
