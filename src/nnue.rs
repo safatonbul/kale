@@ -16,11 +16,31 @@
 //! işlemcide ondalıklı sayılardan daha hızlı ve SIMD ile 16'şar 16'şar yapılabilir.
 
 use crate::board::Board;
-use crate::types::{Color, Piece};
+use crate::types::Color;
 use std::sync::OnceLock;
 
 pub const HIDDEN: usize = 256;
-const INPUTS: usize = 768;
+/// Şah kovaları açık mı? Ağ dosyası (nets/kale.bin) buna uygun eğitilmiş olmalı
+/// (`train.py --buckets`); boyut kontrolü uyuşmazlığı yakalar.
+const KING_BUCKETS: bool = false;
+const NUM_BUCKETS: usize = if KING_BUCKETS { 8 } else { 1 };
+const INPUTS: usize = 768 * NUM_BUCKETS;
+
+/// Şah kovaları: bakış açısının kendi şahının yeri (aynalanmış, a-d sütunları)
+/// -> ilk katman ağırlıklarının hangi kopyası. train.py'deki BUCKET_MAP ile aynı.
+/// 1. sıra her kare ayrı (rok yapmış/yapmamış şah), 2. sıra ikiye bölünmüş,
+/// 3-4. sıra tek kova, 5-8. sıra tek kova (oyun sonu aktif şah).
+#[rustfmt::skip]
+const BUCKET_MAP: [usize; 32] = [
+    0, 1, 2, 3,
+    4, 4, 5, 5,
+    6, 6, 6, 6,
+    6, 6, 6, 6,
+    7, 7, 7, 7,
+    7, 7, 7, 7,
+    7, 7, 7, 7,
+    7, 7, 7, 7,
+];
 const QA: i32 = 255;
 const QB: i32 = 64;
 /// Ağın çıktısı x SCALE = santipiyon (eğitimdeki SCALE ile aynı olmalı).
@@ -61,30 +81,60 @@ fn network() -> &'static Network {
     })
 }
 
+/// Bir bakış açısının "görüş biçimi": hangi kova ve tahta yatay aynalanmış mı.
+/// İkisi de o tarafın kendi şahının yerine bağlı. Değişirse o tarafın bütün
+/// girdileri değişir (accumulator sıfırdan kurulmalı).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct View {
+    bucket: usize,
+    mirror: usize,
+}
+
+#[inline]
+fn view(board: &Board, perspective: Color) -> View {
+    if !KING_BUCKETS {
+        return View { bucket: 0, mirror: 0 };
+    }
+    let flip = perspective.index();
+    let king = board.king_square(perspective).index() ^ (56 * flip);
+    // Şah e-h sütunlarındaysa tahtayı yatay aynala: kısa ve uzun rok aynı öğrenilir.
+    let mirror = if king & 7 >= 4 { 7 } else { 0 };
+    let king = king ^ mirror;
+    View { bucket: BUCKET_MAP[(king >> 3) * 4 + (king & 7)], mirror }
+}
+
 /// Bir taşın, `perspective` tarafının gözünden girdi numarası.
 /// Siyahın gözünden: renkler yer değiştirir ve tahta dikey çevrilir (kare ^ 56),
 /// böylece "benim e2'deki piyonum" iki taraf için de aynı girdi olur.
+/// Şah kovalarıyla: tahta gerekirse yatay da aynalanır ve kovanın bloğuna kaydırılır.
 #[inline]
-fn feature(perspective: Color, color: Color, kind: usize, square: usize) -> usize {
+fn feature(perspective: Color, view: View, color: Color, kind: usize, square: usize) -> usize {
     let flip = perspective.index();
     let relative_color = color.index() ^ flip;
-    let relative_square = square ^ (56 * flip);
-    relative_color * 384 + kind * 64 + relative_square
+    let relative_square = square ^ (56 * flip) ^ view.mirror;
+    view.bucket * 768 + relative_color * 384 + kind * 64 + relative_square
 }
 
 /// İlk katmanın çıktısı, iki bakış açısı için: [0] beyazın, [1] siyahın gözünden.
 pub type Accumulator = [[i16; HIDDEN]; 2];
 
+/// Tek bir bakış açısının accumulator'ını sıfırdan kurar.
+fn refresh_side(net: &Network, board: &Board, perspective: Color) -> [i16; HIDDEN] {
+    let v = view(board, perspective);
+    let mut values = net.ft_bias;
+    for square in board.occupied() {
+        if let Some(piece) = board.piece_at(square) {
+            let row = &net.ft_weights[feature(perspective, v, piece.color, piece.kind.index(), square.index())];
+            values.iter_mut().zip(row).for_each(|(a, &w)| *a += w);
+        }
+    }
+    values
+}
+
 /// Tahtadaki her taşın katkısını toplayarak accumulator'ı sıfırdan kurar.
 pub fn refresh(board: &Board) -> Accumulator {
     let net = network();
-    let mut acc = [net.ft_bias; 2];
-    for square in board.occupied() {
-        if let Some(piece) = board.piece_at(square) {
-            apply(net, &mut acc, piece, square.index(), true);
-        }
-    }
-    acc
+    [refresh_side(net, board, Color::White), refresh_side(net, board, Color::Black)]
 }
 
 /// Hamleden önceki accumulator'dan sonrakini hesaplar: NNUE'nin "verimli
@@ -94,35 +144,45 @@ pub fn refresh(board: &Board) -> Accumulator {
 /// Hangi karelerin değiştiğini bulmak için hamlenin türüne bakmak yerine iki
 /// tahtayı kare kare karşılaştırırız: rok, geçerken alma, terfi... hepsini
 /// tek bir yöntemle, hatasız yakalar.
+///
+/// Şah kovalarıyla: bir tarafın şahı kova değiştirdiyse (ya da tahtanın ortasını
+/// geçip ayna yönü değiştiyse) o tarafın bütün girdileri değişir; o taraf sıfırdan
+/// kurulur. Diğer taraf her zamanki gibi artımlı güncellenir.
 pub fn update(parent: &Accumulator, before: &Board, after: &Board) -> Accumulator {
     let net = network();
-    // Önce değişiklikleri topla (çıkarılacak / eklenecek satırlar), sonra
+    // Önce değişiklikleri topla (çıkarılacak / eklenecek taşlar), sonra
     // ebeveynden çocuğa TEK geçişte yaz: "kopyala, sonra 2-4 kez üstünden geç"
     // yerine her nöron bir kez okunup bir kez yazılır (bellek trafiği az).
-    let mut removed = [(0usize, 0usize); 2];
-    let mut added = [(0usize, 0usize); 2];
+    let mut removed = [(Color::White, 0usize, 0usize); 2];
+    let mut added = [(Color::White, 0usize, 0usize); 2];
     let (mut n_removed, mut n_added) = (0, 0);
     for square in 0..64 {
         let (old, new) = (before.squares()[square], after.squares()[square]);
         if old != new {
             if let Some(piece) = old {
-                removed[n_removed] = feature_pair(piece, square);
+                removed[n_removed] = (piece.color, piece.kind.index(), square);
                 n_removed += 1;
             }
             if let Some(piece) = new {
-                added[n_added] = feature_pair(piece, square);
+                added[n_added] = (piece.color, piece.kind.index(), square);
                 n_added += 1;
             }
         }
     }
 
     let mut acc = [[0i16; HIDDEN]; 2];
-    for perspective in 0..2 {
-        let pick = |&(white, black): &(usize, usize)| &net.ft_weights[if perspective == 0 { white } else { black }];
-        let src = &parent[perspective];
-        let dst = &mut acc[perspective];
-        let add0 = pick(&added[0]);
-        let sub0 = pick(&removed[0]);
+    for perspective in [Color::White, Color::Black] {
+        let p = perspective.index();
+        let v = view(after, perspective);
+        if v != view(before, perspective) {
+            acc[p] = refresh_side(net, after, perspective);
+            continue;
+        }
+        let row = |&(color, kind, square): &(Color, usize, usize)| &net.ft_weights[feature(perspective, v, color, kind, square)];
+        let src = &parent[p];
+        let dst = &mut acc[p];
+        let add0 = row(&added[0]);
+        let sub0 = row(&removed[0]);
         // Yaygın durumlar ayrı döngüler: derleyici her birini sabit sayıda
         // toplama/çıkarmayla SIMD'e çevirir.
         match (n_added, n_removed) {
@@ -134,14 +194,14 @@ pub fn update(parent: &Accumulator, before: &Board, after: &Board) -> Accumulato
             }
             // Taş alma: hamle eden taş kalkar+konur, alınan taş kalkar.
             (1, 2) => {
-                let sub1 = pick(&removed[1]);
+                let sub1 = row(&removed[1]);
                 for i in 0..HIDDEN {
                     dst[i] = src[i] + add0[i] - sub0[i] - sub1[i];
                 }
             }
             // Rok: şah ve kale kalkar, ikisi de konur.
             (2, 2) => {
-                let (add1, sub1) = (pick(&added[1]), pick(&removed[1]));
+                let (add1, sub1) = (row(&added[1]), row(&removed[1]));
                 for i in 0..HIDDEN {
                     dst[i] = src[i] + add0[i] + add1[i] - sub0[i] - sub1[i];
                 }
@@ -150,30 +210,6 @@ pub fn update(parent: &Accumulator, before: &Board, after: &Board) -> Accumulato
         }
     }
     acc
-}
-
-/// Bir taşın katkısını iki bakış açısının accumulator'ına ekler (refresh için).
-#[inline]
-fn apply(net: &Network, acc: &mut Accumulator, piece: Piece, square: usize, add: bool) {
-    for perspective in [Color::White, Color::Black] {
-        let row = &net.ft_weights[feature(perspective, piece.color, piece.kind.index(), square)];
-        let values = &mut acc[perspective.index()];
-        if add {
-            values.iter_mut().zip(row).for_each(|(a, &w)| *a += w);
-        } else {
-            values.iter_mut().zip(row).for_each(|(a, &w)| *a -= w);
-        }
-    }
-}
-
-/// Bir taşın (beyazın gözünden, siyahın gözünden) girdi numaraları.
-#[inline]
-fn feature_pair(piece: Piece, square: usize) -> (usize, usize) {
-    let kind = piece.kind.index();
-    (
-        feature(Color::White, piece.color, kind, square),
-        feature(Color::Black, piece.color, kind, square),
-    )
 }
 
 /// Hazır accumulator'dan, `side` (sırası gelen taraf) gözünden puan (santipiyon).

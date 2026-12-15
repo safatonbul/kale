@@ -20,6 +20,7 @@ import time
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 RECORD_SIZE = 68  # bkz. src/datagen.rs
 # Puan ölçeği: ağın çıktısı x SCALE = santipiyon. sigmoid(puan / SCALE) ~ kazanma olasılığı.
@@ -28,6 +29,27 @@ SCALE = 400
 # Ağırlıklar bu katsayılarla çarpılıp tam sayıya yuvarlanır.
 QA = 255
 QB = 64
+
+# Şah kovaları (king buckets): her bakış açısı için o tarafın şahının yerine göre
+# ilk katmanın ağırlıklarının farklı bir kopyası kullanılır. Böylece ağ "şahım
+# kısa roktayken h-piyonu", "şahım merkezdeyken açık e-hattı" gibi bağlamları
+# ayrı ayrı öğrenir. Şah e-h sütunlarındaysa tahta yatay aynalanır (kısa/uzun
+# rok aynı şekilde öğrenilir), bu yüzden kovalar sadece a-d sütunları için:
+#   1. sıra: a1 b1 c1 d1 ayrı ayrı (rok yapmış / yapmamış şah)
+#   2. sıra: a-b, c-d
+#   3-4. sıra: tek kova     5-8. sıra: tek kova (oyun sonu aktif şah)
+# motor (src/nnue.rs) ile aynı olmalı.
+BUCKET_MAP = [
+    0, 1, 2, 3,
+    4, 4, 5, 5,
+    6, 6, 6, 6,
+    6, 6, 6, 6,
+    7, 7, 7, 7,
+    7, 7, 7, 7,
+    7, 7, 7, 7,
+    7, 7, 7, 7,
+]
+NUM_BUCKETS = 8
 
 
 def screlu(x):
@@ -38,14 +60,25 @@ def screlu(x):
 
 
 class Net(nn.Module):
-    def __init__(self, hidden):
+    def __init__(self, hidden, inputs):
         super().__init__()
-        # "Feature transformer": 768 girdiyi 256 nörona dönüştüren katman.
-        # Motor bunu "accumulator" olarak tutar ve hamle yapılınca sadece
-        # değişen 2-4 taşın katkısını ekleyip çıkararak günceller (NNUE'nin
-        # "efficiently updatable" kısmı).
-        self.ft = nn.Linear(768, hidden)
+        # "Feature transformer": girdileri (768, şah kovalarıyla 768 x 8) 256 nörona
+        # dönüştüren katman. Motor bunu "accumulator" olarak tutar ve hamle
+        # yapılınca sadece değişen 2-4 taşın katkısını ekleyip çıkararak günceller
+        # (NNUE'nin "efficiently updatable" kısmı).
+        # Ağırlıklar [girdi][nöron] düzeninde; son satır boş yuvalar için (hep 0).
+        # Girdi bir 0/1 vektörü olduğu için çarpım yerine aktif satırları toplamak
+        # yeter (embedding_bag): 6144 genişliğinde yoğun matris kurmaya gerek yok.
+        self.inputs = inputs
+        bound = 1.0 / math.sqrt(768)
+        w = torch.empty(inputs + 1, hidden).uniform_(-bound, bound)
+        w[inputs] = 0.0
+        self.ft_weight = nn.Parameter(w)
+        self.ft_bias = nn.Parameter(torch.empty(hidden).uniform_(-bound, bound))
         self.out = nn.Linear(2 * hidden, 1)
+
+    def ft(self, idx):
+        return F.embedding_bag(idx, self.ft_weight, mode="sum", padding_idx=self.inputs) + self.ft_bias
 
     def forward(self, stm, nstm):
         a = screlu(self.ft(stm))
@@ -77,31 +110,44 @@ def load(paths, device):
     return squares, pieces, score, result, stm
 
 
-def features(squares, pieces, perspective):
-    """Her pozisyon için 768'lik 0/1 vektör, verilen bakış açısından.
-    perspective: her satır için 0 (beyaz) ya da 1 (siyah)."""
+def features(squares, pieces, perspective, buckets):
+    """Her pozisyon için aktif girdilerin numaraları (en fazla 32; boş yuvalar = çöp
+    numarası `inputs`), verilen bakış açısından. perspective: her satır için 0 (beyaz)
+    ya da 1 (siyah)."""
     valid = pieces != 255
     p = pieces.long()
+    sq = squares.long()
     color = p // 6
     kind = p % 6
     persp = perspective.unsqueeze(1)
     # Siyahın gözünden: renkler yer değiştirir ("benim" = siyah), tahta dikey çevrilir.
     rel_color = color ^ persp
-    rel_square = squares.long() ^ (56 * persp)
-    index = rel_color * 384 + kind * 64 + rel_square
-    index = torch.where(valid, index, torch.full_like(index, 768))  # boş yuvalar çöp sütuna
-    x = torch.zeros(squares.shape[0], 769, device=squares.device)
-    x.scatter_(1, index, 1.0)
-    return x[:, :768]
+    rel_square = sq ^ (56 * persp)
+    inputs = 768
+    if buckets:
+        inputs = 768 * NUM_BUCKETS
+        # Bu bakış açısının kendi şahı (beyaz şah = 5, siyah şah = 11).
+        king_code = 5 + 6 * persp
+        king_sq = (sq * (p == king_code)).sum(1, keepdim=True)
+        king_rel = king_sq ^ (56 * persp)
+        mirror = ((king_rel & 7) >= 4).long()
+        king_rel = king_rel ^ (7 * mirror)
+        bucket_map = torch.tensor(BUCKET_MAP, device=squares.device)
+        bucket = bucket_map[(king_rel >> 3) * 4 + (king_rel & 7)]
+        rel_square = rel_square ^ (7 * mirror)
+        index = bucket * 768 + rel_color * 384 + kind * 64 + rel_square
+    else:
+        index = rel_color * 384 + kind * 64 + rel_square
+    return torch.where(valid, index, torch.full_like(index, inputs))
 
 
-def batch_loss(model, data, idx, lam):
+def batch_loss(model, data, idx, lam, buckets):
     squares, pieces, score, result, stm = (t[idx] for t in data)
     score = score.float()
     result = result.float() / 2.0
     stm = stm.long()
-    x_stm = features(squares, pieces, stm)
-    x_nstm = features(squares, pieces, 1 - stm)
+    x_stm = features(squares, pieces, stm, buckets)
+    x_nstm = features(squares, pieces, 1 - stm, buckets)
     # Veride puan ve sonuç beyaz açısından; ağ sırası gelen açısından tahmin ediyor.
     white = stm == 0
     score = torch.where(white, score, -score)
@@ -118,8 +164,8 @@ def export(model, path):
     ft sapmaları    i16 [H]       (x QA)
     çıkış ağırlık.  i16 [2H]      (x QB)
     çıkış sapması   i32           (x QA*QB)"""
-    ft_w = (model.ft.weight.detach().T * QA).round().to(torch.int16).cpu().numpy()
-    ft_b = (model.ft.bias.detach() * QA).round().to(torch.int16).cpu().numpy()
+    ft_w = (model.ft_weight.detach()[: model.inputs] * QA).round().to(torch.int16).cpu().numpy()
+    ft_b = (model.ft_bias.detach() * QA).round().to(torch.int16).cpu().numpy()
     out_w = (model.out.weight.detach().reshape(-1) * QB).round().to(torch.int16).cpu().numpy()
     out_b = np.array([round(model.out.bias.item() * QA * QB)], dtype=np.int32)
     with open(path, "wb") as f:
@@ -132,6 +178,7 @@ def main():
     ap.add_argument("--data", required=True, nargs="+", help="bir ya da birden çok .bin dosyası")
     ap.add_argument("--out", required=True)
     ap.add_argument("--hidden", type=int, default=256)
+    ap.add_argument("--buckets", action="store_true", help="şah kovaları (768 x 8 girdi)")
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=0.001)
@@ -147,7 +194,9 @@ def main():
     val_idx, train_idx = perm[:n_val], perm[n_val:]
     print(f"{n} pozisyon ({n - n_val} eğitim, {n_val} doğrulama)")
 
-    model = Net(args.hidden).to(device)
+    inputs = 768 * NUM_BUCKETS if args.buckets else 768
+    model = Net(args.hidden, inputs).to(device)
+    print(f"Ağ: {inputs} girdi -> {args.hidden}x2 -> 1" + (" (şah kovaları)" if args.buckets else ""))
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     steps_per_epoch = math.ceil(train_idx.numel() / args.batch)
     total_steps = steps_per_epoch * args.epochs
@@ -161,7 +210,7 @@ def main():
         total = 0.0
         for i in range(steps_per_epoch):
             idx = order[i * args.batch : (i + 1) * args.batch]
-            loss = batch_loss(model, data, idx, args.lam)
+            loss = batch_loss(model, data, idx, args.lam, args.buckets)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -175,7 +224,7 @@ def main():
         model.eval()
         with torch.no_grad():
             val = sum(
-                batch_loss(model, data, val_idx[j : j + args.batch], args.lam).item()
+                batch_loss(model, data, val_idx[j : j + args.batch], args.lam, args.buckets).item()
                 for j in range(0, n_val, args.batch)
             ) / math.ceil(n_val / args.batch)
         print(f"epoch {epoch:3d} | eğitim kaybı {total / steps_per_epoch:.6f} | doğrulama {val:.6f} | {time.time() - start:.1f} sn", flush=True)
