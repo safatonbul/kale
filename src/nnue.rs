@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 pub const HIDDEN: usize = 256;
 /// Şah kovaları açık mı? Ağ dosyası (nets/kale.bin) buna uygun eğitilmiş olmalı
 /// (`train.py --buckets`); boyut kontrolü uyuşmazlığı yakalar.
-const KING_BUCKETS: bool = true;
+const KING_BUCKETS: bool = false;
 const NUM_BUCKETS: usize = if KING_BUCKETS { 8 } else { 1 };
 const INPUTS: usize = 768 * NUM_BUCKETS;
 
