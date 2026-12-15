@@ -14,13 +14,16 @@
     .\scripts\sprt.ps1                      # son commit'e (HEAD) karşı
     .\scripts\sprt.ps1 -Base a487456        # belirli bir commit'e karşı
     .\scripts\sprt.ps1 -Elo0 -5 -Elo1 0     # "güç kaybetmedi mi?" testi (hızlandırma, temizlik için)
+    .\scripts\sprt.ps1 -NewOptions "option.SyzygyPath=C:\...\syzygy"   # sadece yeni sürüme UCI ayarı
 #>
 param(
     [string]$Base = "HEAD",
     [double]$Elo0 = 0,
     [double]$Elo1 = 5,
     [string]$TC = "8+0.08",
-    [int]$Concurrency = 14
+    [int]$Concurrency = 14,
+    # Sadece yeni sürüme verilecek fastchess motor ayarları (ör. "option.SyzygyPath=...").
+    [string[]]$NewOptions = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -70,7 +73,7 @@ New-Item -ItemType Directory -Force (Split-Path $pgn) | Out-Null
 Set-Location $tools
 Write-Host "== SPRT: yeni vs $baseCommit | tc=$TC | elo0=$Elo0 elo1=$Elo1 | $Concurrency eşzamanlı oyun" -ForegroundColor Cyan
 & $fastchess `
-    -engine cmd=$dev name=yeni `
+    -engine cmd=$dev name=yeni @NewOptions `
     -engine cmd=$base name=eski-$baseCommit `
     -each proto=uci tc=$TC option.Hash=16 `
     -openings file=$book format=pgn order=random `
