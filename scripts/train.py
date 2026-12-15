@@ -60,7 +60,7 @@ def screlu(x):
 
 
 class Net(nn.Module):
-    def __init__(self, hidden, inputs):
+    def __init__(self, hidden, inputs, factorize):
         super().__init__()
         # "Feature transformer": girdileri (768, şah kovalarıyla 768 x 8) 256 nörona
         # dönüştüren katman. Motor bunu "accumulator" olarak tutar ve hamle
@@ -76,9 +76,35 @@ class Net(nn.Module):
         self.ft_weight = nn.Parameter(w)
         self.ft_bias = nn.Parameter(torch.empty(hidden).uniform_(-bound, bound))
         self.out = nn.Linear(2 * hidden, 1)
+        # Factorizer (sadece şah kovalarıyla): her pozisyonda, kova ne olursa olsun
+        # kullanılan ORTAK bir 768'lik ağırlık seti. Genel bilgiyi ("at merkezde iyi")
+        # ağ burada öğrenir; kovalar sadece şahın yerine özgü FARKLARI öğrenir.
+        # Kovalar sıfırdan başlar (başta hepsi aynı = kovasız ağ) ve weight decay
+        # onları sıfıra çeker: veri bir farkı desteklemiyorsa kova onu ezberlemez.
+        # Dışa aktarırken ortak set her kovaya eklenir: motor için hiçbir şey değişmez.
+        self.factorize = factorize
+        if factorize:
+            with torch.no_grad():
+                self.ft_weight.zero_()
+            f = torch.empty(768 + 1, hidden).uniform_(-bound, bound)
+            f[768] = 0.0
+            self.factor_weight = nn.Parameter(f)
 
     def ft(self, idx):
-        return F.embedding_bag(idx, self.ft_weight, mode="sum", padding_idx=self.inputs) + self.ft_bias
+        x = F.embedding_bag(idx, self.ft_weight, mode="sum", padding_idx=self.inputs) + self.ft_bias
+        if self.factorize:
+            # Kova bloğunu at: kovadan bağımsız 0..767 numarası (boş yuva → 768).
+            base = torch.where(idx == self.inputs, torch.full_like(idx, 768), idx % 768)
+            x = x + F.embedding_bag(base, self.factor_weight, mode="sum", padding_idx=768)
+        return x
+
+    def merged_ft_weight(self):
+        """Motorun kullanacağı tek tablo: kova ağırlıkları + (varsa) ortak set."""
+        w = self.ft_weight.detach()[: self.inputs]
+        if self.factorize:
+            buckets = self.inputs // 768
+            w = w + self.factor_weight.detach()[:768].repeat(buckets, 1)
+        return w
 
     def forward(self, stm, nstm):
         a = screlu(self.ft(stm))
@@ -164,7 +190,7 @@ def export(model, path):
     ft sapmaları    i16 [H]       (x QA)
     çıkış ağırlık.  i16 [2H]      (x QB)
     çıkış sapması   i32           (x QA*QB)"""
-    ft_w = (model.ft_weight.detach()[: model.inputs] * QA).round().to(torch.int16).cpu().numpy()
+    ft_w = (model.merged_ft_weight() * QA).round().to(torch.int16).cpu().numpy()
     ft_b = (model.ft_bias.detach() * QA).round().to(torch.int16).cpu().numpy()
     out_w = (model.out.weight.detach().reshape(-1) * QB).round().to(torch.int16).cpu().numpy()
     out_b = np.array([round(model.out.bias.item() * QA * QB)], dtype=np.int32)
@@ -179,6 +205,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--buckets", action="store_true", help="şah kovaları (768 x 8 girdi)")
+    ap.add_argument("--no-factorize", action="store_true", help="kovalarla factorizer KULLANMA")
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=0.001)
@@ -189,13 +216,18 @@ def main():
     torch.manual_seed(1)
     data = load(args.data, device)
     n = data[0].shape[0]
-    perm = torch.randperm(n, device=device)
+    # Doğrulama: dosyanın SONUNDAKİ bitişik blok. Bir oyunun pozisyonları dosyada
+    # art arda durur; rastgele pozisyon seçseydik doğrulamadaki bir pozisyonun aynı
+    # oyundaki komşuları eğitimde kalırdı ve ezberleyen bir ağ doğrulamada da iyi
+    # görünürdü (kovalı ağda tam olarak bu oldu). Blok halinde ayırınca doğrulama
+    # oyunlarının hiçbiri (sınırdaki tek oyun hariç) eğitimde yoktur.
     n_val = min(n // 100, 200_000)
-    val_idx, train_idx = perm[:n_val], perm[n_val:]
+    val_idx = torch.arange(n - n_val, n, device=device)
+    train_idx = torch.arange(0, n - n_val, device=device)
     print(f"{n} pozisyon ({n - n_val} eğitim, {n_val} doğrulama)")
 
     inputs = 768 * NUM_BUCKETS if args.buckets else 768
-    model = Net(args.hidden, inputs).to(device)
+    model = Net(args.hidden, inputs, args.buckets and not args.no_factorize).to(device)
     print(f"Ağ: {inputs} girdi -> {args.hidden}x2 -> 1" + (" (şah kovaları)" if args.buckets else ""))
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
     steps_per_epoch = math.ceil(train_idx.numel() / args.batch)
