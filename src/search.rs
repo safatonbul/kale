@@ -103,6 +103,9 @@ pub struct Searcher<'a> {
     /// NNUE accumulator yığını: accumulators[ply] o derinlikteki pozisyonun.
     /// Her çocuk pozisyonunki ebeveyninkinden güncellenerek hesaplanır.
     accumulators: Box<[Accumulator; MAX_PLY + 1]>,
+    /// Her ply'daki durağan değerlendirme ("improving" için: 2 ply öncesiyle karşılaştırılır).
+    /// Şah altındaki düğümlerde NO_EVAL.
+    static_evals: [i32; MAX_PLY + 2],
     /// Kökteki her hamlenin alt ağacına harcanan düğüm sayısı ([kaynak][hedef]).
     /// Zaman yönetimi bunu "en iyi hamle ne kadar tartışmasız?" diye okur.
     root_move_nodes: Box<[[u64; 64]; 64]>,
@@ -141,6 +144,7 @@ impl<'a> Searcher<'a> {
             pv_len: [0; MAX_PLY],
             accumulators: vec![[[0; nnue::HIDDEN]; 2]; MAX_PLY + 1].try_into().unwrap(),
             root_move_nodes: Box::new([[0; 64]; 64]),
+            static_evals: [NO_EVAL; MAX_PLY + 2],
             ponder: None,
             external_stop: None,
             clock_start: Instant::now(),
@@ -359,7 +363,8 @@ impl<'a> Searcher<'a> {
         // Hafızaya bak: bu pozisyonu yeterli derinlikte daha önce aradık mı?
         let hash = board.hash();
         let mut tt_move = Move::NULL;
-        if let Some(entry) = self.tt.probe(hash) {
+        let tt_entry = self.tt.probe(hash);
+        if let Some(entry) = tt_entry {
             tt_move = entry.best_move;
             // PV düğümlerinde kesme yapmayız ki ana varyant eksiksiz kalsın.
             if !pv_node && entry.depth as i32 >= depth {
@@ -380,13 +385,38 @@ impl<'a> Searcher<'a> {
         // Pozisyonun "durağan" değerlendirmesi: hiç arama yapmadan ilk izlenim.
         // Şah altındayken anlamsızdır (tehdit hemen çözülmeli).
         let static_eval = if in_check { -INFINITY } else { self.evaluate(board, ply) };
+        self.static_evals[ply] = if in_check { NO_EVAL } else { static_eval };
+
+        // "Improving": 2 ply önce (bizim bir önceki hamlemizde) durumumuz daha mı
+        // kötüydü? İyileşiyorsak budamalarda daha temkinli olmak gerekmez, kötüleşiyorsak
+        // (ör. rakip tehdit kuruyor) daha da cesur budayabiliriz: zaten iyi değiliz.
+        let improving = !in_check
+            && (ply < 2 || self.static_evals[ply - 2] == NO_EVAL || static_eval > self.static_evals[ply - 2]);
+
+        // TT'deki puan, durağan değerlendirmeden daha bilgilidir (arama sonucu).
+        // Sınır türü izin veriyorsa ilk izlenim olarak onu kullan.
+        let mut eval = static_eval;
+        if let Some(entry) = tt_entry
+            && !in_check
+        {
+            let tt_score = score_from_tt(entry.score as i32, ply);
+            let better = match entry.bound {
+                Bound::Exact => true,
+                Bound::Lower => tt_score > eval,
+                Bound::Upper => tt_score < eval,
+                Bound::None => false,
+            };
+            if better && tt_score.abs() < MATE_BOUND {
+                eval = tt_score;
+            }
+        }
 
         // Reverse futility pruning: Sığ derinlikte, ilk izlenimimiz beta'nın
         // fazlasıyla üstündeyse (derinlik başına bir güvenlik payıyla), rakibin
         // kalan birkaç hamlede bu farkı kapatması pek olası değil: aramadan dön.
         if !pv_node && !in_check && ply > 0 && depth <= RFP_MAX_DEPTH && beta.abs() < MATE_BOUND {
-            if static_eval - RFP_MARGIN * depth >= beta {
-                return static_eval;
+            if eval - RFP_MARGIN * (depth - improving as i32) >= beta {
+                return eval;
             }
         }
 
@@ -401,7 +431,7 @@ impl<'a> Searcher<'a> {
             && ply > 0
             && depth >= 3
             && board.has_non_pawn_material(us)
-            && static_eval >= beta
+            && eval >= beta
         {
             let reduction = 3 + depth / 4;
             let child = board.make_null_move();
@@ -416,6 +446,13 @@ impl<'a> Searcher<'a> {
                 // Pas geçerek bulunan mat puanına güvenme, sadece beta döndür.
                 return if score >= MATE_BOUND { beta } else { score };
             }
+        }
+
+        // IIR (Internal Iterative Reduction): TT'de bu pozisyon için hamle yoksa
+        // hamle sıralamamız kör demektir; tam derinlikte aramak pahalı ve verimsiz.
+        // Biraz sığ ara: bir sonraki iterasyonda TT'de hamle hazır olur.
+        if tt_move == Move::NULL && depth >= IIR_MIN_DEPTH {
+            depth -= 1;
         }
 
         let mut moves = MoveList::new();
@@ -440,11 +477,41 @@ impl<'a> Searcher<'a> {
         let mut legal = 0;
         // Denenen sessiz hamleler: budama olursa bunlar "işe yaramadı" diye cezalandırılır.
         let mut quiets_tried = MoveList::new();
+        // LMP: sığ derinlikte bu kadar hamle denendikten sonra sessiz hamleler atlanır.
+        let lmp_limit = (LMP_BASE + depth * depth) as usize / if improving { 1 } else { 2 };
+        let mut skip_quiets = false;
 
         self.positions.push(hash);
         for i in 0..moves.len() {
             pick_next(&mut moves, &mut scores, i);
             let mv = moves[i];
+
+            // Hamleyi yapmadan önce budama (hamle yapmak ve accumulator güncellemek pahalı).
+            // En az bir hamle mat olmayan bir sonuç verdikten sonra: yoksa mat/pat
+            // tespiti ya da tek kurtarıcı hamle kaçabilir.
+            if ply > 0 && best_score > -MATE_BOUND && !in_check {
+                if is_quiet(mv) {
+                    if skip_quiets {
+                        continue;
+                    }
+                    // Late Move Pruning: sıralama iyi; listenin bu kadar gerisindeki
+                    // sessiz hamlelerin sığ derinlikte bir şey değiştirmesi beklenmez.
+                    if !pv_node && depth <= LMP_MAX_DEPTH && legal >= lmp_limit {
+                        skip_quiets = true;
+                        continue;
+                    }
+                }
+                // SEE budaması: sığ derinlikte taş kaybettiren hamleler (sessiz hamle
+                // taşını korunmasız kareye götürüyor ya da kötü bir alış) atlanır.
+                // Eşik derinlikle gevşer: derin aramada fedaları da görmek isteriz.
+                if depth <= SEE_PRUNE_MAX_DEPTH {
+                    let threshold = if is_quiet(mv) { -SEE_QUIET_MARGIN * depth } else { -SEE_CAPTURE_MARGIN * depth };
+                    if !see_ge(board, mv, threshold) {
+                        continue;
+                    }
+                }
+            }
+
             let child = board.make_move(mv);
             // Sözde yasal hamle şahımızı açıkta bırakıyorsa atla.
             if child.is_attacked(child.king_square(us), !us) {
@@ -464,7 +531,7 @@ impl<'a> Searcher<'a> {
                 && is_quiet(mv)
                 && !gives_check
                 && alpha.abs() < MATE_BOUND
-                && static_eval + FUTILITY_BASE + FUTILITY_PER_DEPTH * depth <= alpha
+                && eval + FUTILITY_BASE + FUTILITY_PER_DEPTH * depth <= alpha
             {
                 continue;
             }
@@ -563,6 +630,26 @@ impl<'a> Searcher<'a> {
             return self.evaluate(board, ply);
         }
 
+        // Quiescence'ta da hafızaya bak: herhangi bir derinlikteki kayıt, sadece
+        // taş almalara bakan bu aramadan daha bilgilidir. Sadece sıfır pencerede
+        // (PV dışı) kes, ana varyant eksik kalmasın.
+        let hash = board.hash();
+        let pv_node = beta - alpha > 1;
+        if !pv_node && let Some(entry) = self.tt.probe(hash) {
+            let score = score_from_tt(entry.score as i32, ply);
+            let usable = match entry.bound {
+                Bound::Exact => true,
+                Bound::Lower => score >= beta,
+                Bound::Upper => score <= alpha,
+                Bound::None => false,
+            };
+            if usable {
+                return score;
+            }
+        }
+        let original_alpha = alpha;
+        let mut best_move = Move::NULL;
+
         // Şah altındayken "hiçbir şey yapmama" seçeneği yoktur: tüm kaçışlara bak.
         let in_check = board.in_check();
         let mut best_score = -INFINITY;
@@ -607,6 +694,7 @@ impl<'a> Searcher<'a> {
             if score > best_score {
                 best_score = score;
                 if score > alpha {
+                    best_move = mv;
                     alpha = score;
                     if alpha >= beta {
                         break;
@@ -618,6 +706,17 @@ impl<'a> Searcher<'a> {
         if in_check && legal == 0 {
             return -MATE + ply as i32;
         }
+        // Derinlik 0 olarak sakla: ana arama (derinlik ≥ 1) bunu kesme için kullanmaz,
+        // ama hamlesini sıralamada, quiescence ise kesmede kullanır.
+        let bound = if best_score >= beta {
+            Bound::Lower
+        } else if best_score > original_alpha {
+            Bound::Exact
+        } else {
+            Bound::Upper
+        };
+        let stored_move = if bound == Bound::Upper { Move::NULL } else { best_move };
+        self.tt.store(hash, 0, score_to_tt(best_score, ply), bound, stored_move);
         best_score
     }
 
@@ -749,6 +848,18 @@ fn move_order_score(board: &Board, mv: Move, tt_move: Move) -> i32 {
 const ASPIRATION_MIN_DEPTH: u32 = 4;
 const ASPIRATION_DELTA: i32 = 25;
 const ASPIRATION_GIVE_UP: i32 = 1000;
+
+/// Şah altındaki düğümlerin durağan değerlendirmesi yerine konan işaret.
+const NO_EVAL: i32 = i32::MIN;
+/// IIR bu derinlikten itibaren.
+const IIR_MIN_DEPTH: i32 = 4;
+/// LMP: en fazla bu derinlikte; sınır = (taban + derinlik²) [improving değilse yarısı].
+const LMP_MAX_DEPTH: i32 = 8;
+const LMP_BASE: i32 = 3;
+/// SEE budaması: en fazla bu derinlikte; eşik = -pay x derinlik.
+const SEE_PRUNE_MAX_DEPTH: i32 = 8;
+const SEE_QUIET_MARGIN: i32 = 60;
+const SEE_CAPTURE_MARGIN: i32 = 100;
 
 /// Futility pruning en fazla bu derinlikte; pay = taban + derinlik başına artış.
 const FUTILITY_MAX_DEPTH: i32 = 6;
