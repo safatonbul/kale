@@ -47,7 +47,7 @@ const TM_MIN_DEPTH: u32 = 6;
 /// En iyi hamle değişse de puan bu kadar (santipiyon) yakınsa hamleler eşdeğer sayılır.
 const TM_EQUAL_MOVES_MARGIN: i32 = 10;
 /// Hedef sürenin bu oranı geçildiyse yeni derinliğe başlanmaz.
-const TM_NEXT_DEPTH_RATIO: f64 = 0.5;
+const TM_NEXT_DEPTH_RATIO: f64 = 0.6;
 
 /// Aramanın ne zaman duracağı.
 #[derive(Clone, Copy, Debug)]

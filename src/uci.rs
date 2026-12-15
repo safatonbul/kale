@@ -275,13 +275,13 @@ fn parse_go(args: &[&str], side: Color, move_overhead: u64) -> Limits {
         limits.soft_time = Some(t);
         limits.hard_time = Some(t);
     } else if let Some(ms) = time {
-        // Kalan süreyi kalan hamle sayısına (bilinmiyorsa ~25 varsay) böl,
+        // Kalan süreyi kalan hamle sayısına (bilinmiyorsa ~20 varsay) böl,
         // artırımın yarısını ekle. Bu temel "hedef" süre (soft); arama bunu
         // pozisyonun zorluğuna göre küçültür ya da büyütür (Searcher::time_scale).
         // Artırımın tamamını harcamamak saatte yedek süre biriktirir.
         // Hiçbir durumda "hard" sınırı aşılmaz; o da kalan sürenin yarısını geçmez.
         let available = ms.saturating_sub(move_overhead).max(1);
-        let moves_left = moves_to_go.unwrap_or(25).clamp(1, 50);
+        let moves_left = moves_to_go.unwrap_or(20).clamp(1, 50);
         let hard = (available / 2).max(1);
         let soft = (available / moves_left + increment / 2).min(hard);
         limits.soft_time = Some(Duration::from_millis(soft));
