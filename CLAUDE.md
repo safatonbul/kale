@@ -53,5 +53,14 @@ Testler sırayla çalışmalı (aynı anda iki maç = bozuk sonuç). Commit mesa
    ✅ A grubu (improving, LMP, SEE budaması, IIR, quiescence TT, TT'li eval): **+205 ± 25** (404 oyun)
    ❌ B grubu (continuation/capture history, history'li LMR): -5 ± 11 (1602 oyun) → geri alındı (2f720d2'de duruyor)
    ~ C grubu (singular extension): +15 ± 17 (596 oyun, erken durduruldu, tutuldu; kesinleşmedi)
-8. Sırada: NNUE ağıyla yeni veri üret → 2. ağ (daha büyük veri, belki 512 nöron); çıkarım hızı (SIMD, accumulator tembel güncelleme);
-   arama: SEE ile ana aramada budama, history iyileştirmeleri, çoklu iş parçacığı (Lazy SMP)
+8. 15-16 Ara 2026:
+   ❌ Şah kovalı ağ (eski veriyle): SPRT -220; factorizer'la da ezberledi (doğrulama erken yükseliyor). Veri yetmiyor.
+      Ders: doğrulama OYUN bazlı olmalı (pozisyon bazlı ezberi gizler); hiçbir şey SPRT'siz motora girmez.
+   ❌ LMP şah çeken hamle muafiyeti: -17 ± 21 (396 oyun), geri alındı
+   ✅ Cömert zaman (kalan/20, yeni derinlik eşiği %60): +30 ± 15 (804 oyun)
+   ~ Syzygy 5 taş (SyzygyPath, varsayılan kapalı): +3 ± 12 (1198 oyun), kısa sürede belirsiz
+   ✅ gen2 ağ (78M poz.: 31M eski + 47M NNUE motorlu self-play, 256 nöron): **+301 ± 37** (352 oyun)
+   Ölçüm (806595f, 10+0.1): SF-2800 %69.2 (60 oyun), SF-3000 %43.25 (200 oyun) → **~2950 Elo**
+   Kayıp analizi: `scripts\loss_report.py <pgn>`
+9. Sırada: gen3 veri (gen2 ağıyla, daha uzun), 512 nöron, kovalar ancak çok daha fazla veriyle;
+   arama: B grubunu (history) düşük ayarlarla yeniden dene, SPSA parametre ayarı; NNUE hız (tembel güncelleme)
