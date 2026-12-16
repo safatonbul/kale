@@ -20,7 +20,7 @@ fn main() {
             println!("  kale                          UCI modu (satranç arayüzleri için)");
             println!("  kale perft <derinlik> [FEN]   hamle üretimini say ve hızını ölç");
             println!("  kale bench [derinlik]         sabit pozisyon setinde arama testi");
-            println!("  kale datagen <oyun> [iş parçacığı] [düğüm] [dosya]");
+            println!("  kale datagen <oyun> [iş parçacığı] [düğüm] [dosya] [syzygy]");
             println!("                                NNUE için self-play veri üret");
             println!("  kale convert <girdi.txt> <çıktı.bin>");
             println!("                                veriyi eğitim için ikili formata çevir");
@@ -106,12 +106,22 @@ fn run_bench(args: &[String]) {
     println!("Hız:  {:.0} düğüm/sn", total_nodes as f64 / seconds);
 }
 
-/// `kale datagen 100000 14 5000 data/selfplay.txt`
+/// `kale datagen 100000 14 5000 data/selfplay.txt [syzygy klasörü]`
 fn run_datagen(args: &[String]) {
     let arg = |i: usize, default: u64| args.get(i).and_then(|v| v.parse().ok()).unwrap_or(default);
     let games = arg(0, 1000);
-    let threads = arg(1, 14).max(1) as usize;
+    let threads = arg(1, 16).max(1) as usize;
     let nodes = arg(2, 5000).max(1);
     let path = args.get(3).map_or("data/selfplay.txt", String::as_str);
+    // 5. argüman: Syzygy tablo klasörü (verilirse oyun sonları tablolarla hakemlenir)
+    if let Some(tb) = args.get(4) {
+        match kale::syzygy::init(tb) {
+            Ok(n) => println!("Syzygy: {n} taşa kadar tablolar yüklendi ({tb})"),
+            Err(e) => {
+                println!("Syzygy yüklenemedi: {e}");
+                return;
+            }
+        }
+    }
     kale::datagen::run(games, threads, nodes, path);
 }

@@ -166,6 +166,23 @@ fn play_game(rng: &mut Rng, tt: &TranspositionTable, nodes: u64) -> Option<GameR
         if history.len() >= MAX_GAME_PLIES {
             break 0.5;
         }
+        // Syzygy hakemliği: taş sayısı tabloların kapsamına indiyse sonuç kesin
+        // bellidir; oynamaya devam etmeye gerek yok. Böylece "ölü beraberlik"
+        // oyun sonları motorun yanılgısıyla değil, gerçek sonuçla etiketlenir.
+        // Sadece 50 hamle sayacı sıfırken (taş alındığı/piyon sürüldüğü an):
+        // tablolar sayacın 0 olduğunu varsayar; taş sayısı da zaten ancak
+        // taş alınınca düşer, yani kapsama ilk girişte sayaç hep 0.
+        if board.halfmove_clock() == 0 {
+            if let Some(wdl) = crate::syzygy::probe_wdl(&board) {
+                // wdl sırası gelen tarafın gözünden: 1 kazanç, 0 beraberlik, -1 kayıp
+                let white_wdl = if board.side_to_move() == Color::White { wdl } else { -wdl };
+                break match white_wdl {
+                    1 => 1.0,
+                    -1 => 0.0,
+                    _ => 0.5,
+                };
+            }
+        }
 
         let mut searcher = Searcher::new(tt, &stop, limits, history.clone());
         searcher.print_info = false;

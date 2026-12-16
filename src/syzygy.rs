@@ -220,6 +220,13 @@ mod tests {
         assert_eq!(wdl("8/8/8/4k3/8/8/8/1NN1K3 w - - 0 1"), Some(0));
         // KQvKR: vezirli taraf kazanır.
         assert_eq!(wdl("8/8/8/3rk3/8/8/8/3QK3 w - - 0 1"), Some(1));
+        // 3'e karşı 2 taşlı tablolar (kütüphanedeki dosya adı hatası düzeltildi;
+        // önceden bunların hepsi None dönüyordu). Değerler python-chess ile doğrulandı.
+        if std::path::Path::new("tools/syzygy/KRPvKR.rtbw").exists() {
+            assert_eq!(wdl("8/8/8/3rk3/8/8/1P6/K2R4 w - - 0 1"), Some(1));
+            assert!(wdl("8/8/r7/4k3/2K5/3R4/1P6/8 b - - 0 58").is_some());
+            assert!(wdl("8/8/8/3rk3/8/8/8/KRN5 w - - 0 1").is_some()); // KRNvKR
+        }
         // Kökte: KPvK'de önerilen hamle yasal olmalı ve kazanç vermeli.
         let (mv, w) = probe_root(&Board::from_fen("6k1/8/8/3P4/4K3/8/8/8 w - - 0 1").unwrap()).unwrap();
         assert_eq!(w, 1);

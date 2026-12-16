@@ -1497,8 +1497,11 @@ pub(crate) unsafe fn tb_init(path: &str) -> bool {
         while j_0 < 5 {
             k = 0;
             while k < 5 {
+                // Kale düzeltmesi: orijinalde "K{}{}v{}K" yazıyordu (KRPvRK gibi olmayan
+                // dosya adları) ve 3e karşı 2 taşlı tüm tablolar (KRPvKR, KBPvKB...) yok
+                // sayılıyordu. Fathom (C) kaynağındaki doğru kalıp: "K%c%cvK%c".
                 let str = CString::new(format!(
-                    "K{}{}v{}K",
+                    "K{}{}vK{}",
                     pyrrhic_piece_to_char[(PYRRHIC_QUEEN as i32 - i_4) as usize] as u8 as char,
                     pyrrhic_piece_to_char[(PYRRHIC_QUEEN as i32 - j_0) as usize] as u8 as char,
                     pyrrhic_piece_to_char[(PYRRHIC_QUEEN as i32 - k) as usize] as u8 as char,
