@@ -217,7 +217,7 @@ pub fn evaluate_accumulator(acc: &Accumulator, side: Color) -> i32 {
     let net = network();
     let (ours, theirs) = (&acc[side.index()], &acc[(!side).index()]);
     let (our_weights, their_weights) = net.out_weights.split_at(HIDDEN);
-    let output = screlu_dot(ours, our_weights) as i64 + screlu_dot(theirs, their_weights) as i64;
+    let output = screlu_dot(ours, our_weights) + screlu_dot(theirs, their_weights);
 
     // Toplam QA*QA*QB ölçeğinde; QA'ya bölünce sapmayla aynı ölçeğe (QA*QB) gelir.
     let output = output / QA as i64 + net.out_bias as i64;
@@ -230,9 +230,10 @@ pub fn evaluate(board: &Board) -> i32 {
 }
 
 /// Σ screlu(a) * w, screlu(a) = [0, QA] aralığına kırpılmış a'nın karesi.
-/// i32 yeter: en kötü durumda 256 * 255 * 255 * 127 = 2.11 milyar < 2.147 milyar.
+/// En kötü durumda HIDDEN * 255 * 255 * 127: 256 nöronda 2.11 milyar (i32 sınırında),
+/// 512'de 4.2 milyar (i32'ye sığmaz). Bu yüzden son toplam i64.
 #[inline]
-fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16]) -> i32 {
+fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16]) -> i64 {
     #[cfg(target_feature = "avx2")]
     {
         // SAFETY: bu dal yalnızca AVX2 destekli derlemede var.
@@ -246,12 +247,12 @@ fn screlu_dot(acc: &[i16; HIDDEN], weights: &[i16]) -> i32 {
 
 /// Düz (SIMD'siz) sürüm: hem AVX2'siz işlemciler için hem de testte karşılaştırma için.
 #[allow(dead_code)]
-fn screlu_dot_scalar(acc: &[i16; HIDDEN], weights: &[i16]) -> i32 {
+fn screlu_dot_scalar(acc: &[i16; HIDDEN], weights: &[i16]) -> i64 {
     acc.iter()
         .zip(weights)
         .map(|(&a, &w)| {
             let v = (a as i32).clamp(0, QA);
-            v * w as i32 * v
+            (v * w as i32 * v) as i64
         })
         .sum()
 }
@@ -264,7 +265,7 @@ fn screlu_dot_scalar(acc: &[i16; HIDDEN], weights: &[i16]) -> i32 {
 /// Böylece her komut 8 yerine 16 nöron işler.
 #[cfg(target_feature = "avx2")]
 #[target_feature(enable = "avx2")]
-unsafe fn screlu_dot_avx2(acc: &[i16; HIDDEN], weights: &[i16]) -> i32 {
+unsafe fn screlu_dot_avx2(acc: &[i16; HIDDEN], weights: &[i16]) -> i64 {
     // SAFETY: okumalar acc ve weights sınırları içinde (HIDDEN, 16'nın katı).
     unsafe {
         use std::arch::x86_64::*;
@@ -279,11 +280,11 @@ unsafe fn screlu_dot_avx2(acc: &[i16; HIDDEN], weights: &[i16]) -> i32 {
             let vw = _mm256_mullo_epi16(v, w);
             sum = _mm256_add_epi32(sum, _mm256_madd_epi16(vw, v));
         }
-        // 8 adet 32 bitlik kısmi toplamı tek sayıya indir.
-        let half = _mm_add_epi32(_mm256_castsi256_si128(sum), _mm256_extracti128_si256(sum, 1));
-        let quarter = _mm_add_epi32(half, _mm_shuffle_epi32(half, 0b01_00_11_10));
-        let one = _mm_add_epi32(quarter, _mm_shuffle_epi32(quarter, 0b10_11_00_01));
-        _mm_cvtsi128_si32(one)
+        // 8 kısmi toplam: her biri HIDDEN/8 terim, 512 nöronda bile ≤ 64 * 8.3M = 530M,
+        // 32 bite sığar. Hepsinin toplamı sığmayabilir: 64 bitte topla.
+        let mut lanes = [0i32; 8];
+        _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, sum);
+        lanes.iter().map(|&x| x as i64).sum()
     }
 }
 
