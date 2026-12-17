@@ -62,5 +62,14 @@ Testler sırayla çalışmalı (aynı anda iki maç = bozuk sonuç). Commit mesa
    ✅ gen2 ağ (78M poz.: 31M eski + 47M NNUE motorlu self-play, 256 nöron): **+301 ± 37** (352 oyun)
    Ölçüm (806595f, 10+0.1): SF-2800 %69.2 (60 oyun), SF-3000 %43.25 (200 oyun) → **~2950 Elo**
    Kayıp analizi: `scripts\loss_report.py <pgn>`
-9. Sırada: gen3 veri (gen2 ağıyla, daha uzun), 512 nöron, kovalar ancak çok daha fazla veriyle;
-   arama: B grubunu (history) düşük ayarlarla yeniden dene, SPSA parametre ayarı; NNUE hız (tembel güncelleme)
+9. 17 Ara 2026:
+   ✅ Syzygy düzeltmesi: pyrrhic-rs 3'e karşı 2 taşlı tabloları (KRPvKR, KBPvKB...) yok sayıyordu (dosya adı hatası);
+      python-chess ile 5000/5000 doğrulandı. Datagen'de Syzygy hakemliği (5. argüman), 16 iş parçacığı.
+   ✅ gen3 ağ (106M poz.: gen2 + gen3, gen1 çıkarıldı; train.py veri sığmazsa RAM'de): **+139 ± 23** (484 oyun)
+   Ölçüm (10+0.1): SF-3000 %51.6 (600 oyun, 199G 221B 180M) → **~3010 Elo**. Ders: 200 oyun yetmez (ilk 200'de %44 çıktı).
+   ✅ Finny table (kova değişiminde accumulator önbelleği): kovalı ağda +%21 hız. Kovalar şimdilik kapalı.
+   Kova deneyleri (30M poz., 12 epoch, doğrulama): kovasız 0.00726; eski kova 0.00758 (ezber);
+   kova farkı öğrenme hızı x0.3 + wd 0.1 → 0.00733 (başta önde, sonra geride). 106M ile denenmedi.
+   ❌ Stockfish puanlarıyla yeniden etiketleme: kullanıcı istemedi (motor kendi kendine öğrensin).
+10. Sırada: kovalar 106M+ veriyle (train.py --buckets --bucket-lr/--bucket-wd), çıkış kovaları;
+   arama: hata avı, correction history, continuation history (B grubu dikkatle yeniden), 50 hamle ölçeklemesi, SPSA
