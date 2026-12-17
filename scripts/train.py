@@ -15,6 +15,7 @@ Kullanım:
 
 import argparse
 import math
+import os
 import time
 
 import numpy as np
@@ -23,6 +24,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 RECORD_SIZE = 68  # bkz. src/datagen.rs
+# Veri bundan büyükse ekran kartı yerine RAM'de durur (8 GB kart; model ve ara hesaplara yer kalsın).
+GPU_DATA_LIMIT = 5_500_000_000
 # Puan ölçeği: ağın çıktısı x SCALE = santipiyon. sigmoid(puan / SCALE) ~ kazanma olasılığı.
 SCALE = 400
 # Niceleme (quantization): motor tam sayılarla hesap yapar (çok daha hızlı).
@@ -115,25 +118,37 @@ class Net(nn.Module):
 
 
 def load(paths, device):
-    """Bir ya da birden çok veri dosyasını ekran kartına yükler.
+    """Bir ya da birden çok veri dosyasını tek bir [n, 68] bayt tensörüne yükler.
 
-    Veri ekran kartında sıkıştırılmış halde (pozisyon başına 68 bayt) durur;
-    ondalıklı sayılara her mini-batch'te çevrilir. 80 milyon pozisyon ~5.4 GB:
-    8 GB'lık kartta model ve ara hesaplara da yer kalır.
+    Veri sıkıştırılmış halde (pozisyon başına 68 bayt) durur; ondalıklı sayılara
+    her mini-batch'te çevrilir. Sığarsa ekran kartına konur (en hızlısı). Sığmazsa
+    bilgisayarın RAM'inde kalır ve her mini-batch ekran kartına ayrıca gönderilir:
+    8 GB'lık kartta ~70M pozisyondan fazlası model ve ara hesaplarla birlikte sığmıyor.
+    Dosyalar doğrudan önceden ayrılmış tek diziye okunur (birleştirme kopyası yok,
+    RAM'de ikinci bir kopya oluşmaz).
     """
-    parts = []
-    for path in paths:
-        raw = np.fromfile(path, dtype=np.uint8)
-        n = raw.size // RECORD_SIZE
-        parts.append(raw[: n * RECORD_SIZE].reshape(n, RECORD_SIZE))
-    raw = np.concatenate(parts) if len(parts) > 1 else parts[0]
-    n = raw.shape[0]
-    squares = torch.from_numpy(np.ascontiguousarray(raw[:, 0:32])).to(device)
-    pieces = torch.from_numpy(np.ascontiguousarray(raw[:, 32:64])).to(device)
-    score = torch.from_numpy(raw[:, 64:66].copy().view(np.int16).reshape(n)).to(device)
-    result = torch.from_numpy(np.ascontiguousarray(raw[:, 66])).to(device)
-    stm = torch.from_numpy(np.ascontiguousarray(raw[:, 67])).to(device)
-    return squares, pieces, score, result, stm
+    sizes = [os.path.getsize(p) // RECORD_SIZE for p in paths]
+    n = sum(sizes)
+    raw = np.empty((n, RECORD_SIZE), dtype=np.uint8)
+    at = 0
+    for path, k in zip(paths, sizes):
+        with open(path, "rb") as f:
+            f.readinto(memoryview(raw[at : at + k]).cast("B"))
+        at += k
+    raw = torch.from_numpy(raw)
+    if device == "auto":
+        device = "cuda" if n * RECORD_SIZE <= GPU_DATA_LIMIT else "cpu"
+    return raw.to(device) if device == "cuda" else raw
+
+
+def unpack(rows):
+    """[b, 68] bayt satırlarını alanlarına ayırır (ekran kartında)."""
+    squares = rows[:, 0:32]
+    pieces = rows[:, 32:64]
+    # Puan: little-endian i16 (bayt 64 düşük, 65 yüksek).
+    score = rows[:, 64].int() | (rows[:, 65].int() << 8)
+    score = torch.where(score >= 32768, score - 65536, score)
+    return squares, pieces, score, rows[:, 66], rows[:, 67]
 
 
 def features(squares, pieces, perspective, buckets):
@@ -168,7 +183,8 @@ def features(squares, pieces, perspective, buckets):
 
 
 def batch_loss(model, data, idx, lam, buckets):
-    squares, pieces, score, result, stm = (t[idx] for t in data)
+    rows = data[idx.to(data.device)].to("cuda", non_blocking=True)
+    squares, pieces, score, result, stm = unpack(rows)
     score = score.float()
     result = result.float() / 2.0
     stm = stm.long()
@@ -209,13 +225,16 @@ def main():
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=0.001)
+    ap.add_argument("--data-on", choices=["auto", "cuda", "cpu"], default="auto",
+                    help="verinin durduğu yer (auto: sığarsa ekran kartı)")
     ap.add_argument("--lam", type=float, default=0.75, help="arama puanının ağırlığı (gerisi oyun sonucu)")
     args = ap.parse_args()
 
     device = "cuda"
     torch.manual_seed(1)
-    data = load(args.data, device)
-    n = data[0].shape[0]
+    data = load(args.data, args.data_on)
+    n = data.shape[0]
+    print(f"Veri yeri: {'ekran kartı' if data.is_cuda else 'RAM'} ({n * RECORD_SIZE / 1e9:.1f} GB)")
     # Doğrulama: dosyanın SONUNDAKİ bitişik blok. Bir oyunun pozisyonları dosyada
     # art arda durur; rastgele pozisyon seçseydik doğrulamadaki bir pozisyonun aynı
     # oyundaki komşuları eğitimde kalırdı ve ezberleyen bir ağ doğrulamada da iyi
