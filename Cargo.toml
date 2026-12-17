@@ -2,6 +2,7 @@
 name = "kale"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 # Syzygy okuma kütüphanesi; third_party altındaki kopyada Windows/tablo tespiti düzeltmesi var.

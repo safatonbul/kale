@@ -222,6 +222,8 @@ def main():
     ap.add_argument("--hidden", type=int, default=256)
     ap.add_argument("--buckets", action="store_true", help="şah kovaları (768 x 8 girdi)")
     ap.add_argument("--no-factorize", action="store_true", help="kovalarla factorizer KULLANMA")
+    ap.add_argument("--bucket-lr", type=float, default=1.0, help="kova farklarının öğrenme hızı çarpanı")
+    ap.add_argument("--bucket-wd", type=float, default=0.01, help="kova farklarının weight decay'i")
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch", type=int, default=16384)
     ap.add_argument("--lr", type=float, default=0.001)
@@ -248,11 +250,29 @@ def main():
     inputs = 768 * NUM_BUCKETS if args.buckets else 768
     model = Net(args.hidden, inputs, args.buckets and not args.no_factorize).to(device)
     print(f"Ağ: {inputs} girdi -> {args.hidden}x2 -> 1" + (" (şah kovaları)" if args.buckets else ""))
-    opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=0.01)
+    # Kova farkları (factorizer varken ft_weight) ayrı grup: daha düşük öğrenme hızı ve
+    # daha güçlü weight decay. Adam her ağırlığın adımını kendi gradyan geçmişine göre
+    # ölçeklediği için, şahın nadiren gittiği kovaların ağırlıkları az örnek görmesine
+    # rağmen sık görülenler kadar hızlı öğrenir = birkaç örneği ezberler. Düşük hız ve
+    # sıfıra güçlü çekim, kovanın ancak veri bir farkı tutarlı biçimde destekliyorsa
+    # ortak (factorizer) ağırlıktan uzaklaşmasını sağlar.
+    if model.factorize:
+        bucket_params = [model.ft_weight]
+        other_params = [p for n_, p in model.named_parameters() if n_ != "ft_weight"]
+        groups = [
+            {"params": other_params, "lr": args.lr, "weight_decay": 0.01},
+            {"params": bucket_params, "lr": args.lr * args.bucket_lr, "weight_decay": args.bucket_wd},
+        ]
+        max_lr = [args.lr, args.lr * args.bucket_lr]
+        print(f"Kova farkları: öğrenme hızı x{args.bucket_lr}, weight decay {args.bucket_wd}")
+    else:
+        groups = [{"params": list(model.parameters()), "lr": args.lr, "weight_decay": 0.01}]
+        max_lr = args.lr
+    opt = torch.optim.AdamW(groups)
     steps_per_epoch = math.ceil(train_idx.numel() / args.batch)
     total_steps = steps_per_epoch * args.epochs
     # Öğrenme hızı kosinüs eğrisiyle azalır: başta büyük adımlar, sonda ince ayar.
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=total_steps, pct_start=0.05)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=max_lr, total_steps=total_steps, pct_start=0.05)
 
     # Doğrulamada en iyi epoch'un ağı kaydedilir: ağ ezberlemeye başlarsa
     # (eğitim kaybı düşerken doğrulama yükselirse) sonraki epoch'lar dosyayı bozmaz.
