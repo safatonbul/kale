@@ -69,7 +69,9 @@ Testler sırayla çalışmalı (aynı anda iki maç = bozuk sonuç). Commit mesa
    Ölçüm (10+0.1): SF-3000 %51.6 (600 oyun, 199G 221B 180M) → **~3010 Elo**. Ders: 200 oyun yetmez (ilk 200'de %44 çıktı).
    ✅ Finny table (kova değişiminde accumulator önbelleği): kovalı ağda +%21 hız. Kovalar şimdilik kapalı.
    Kova deneyleri (30M poz., 12 epoch, doğrulama): kovasız 0.00726; eski kova 0.00758 (ezber);
-   kova farkı öğrenme hızı x0.3 + wd 0.1 → 0.00733 (başta önde, sonra geride). 106M ile denenmedi.
+   kova farkı lr x0.3 + wd 0.1 → 0.00733 (başta önde, sonra geride); **lr x0.1 + wd 0.3 → 0.00720 (kovasızı geçti)**.
+   Sıradaki tam eğitim: `train.py --data data\gen2.bin data\gen3.bin --buckets --bucket-lr 0.1 --bucket-wd 0.3 --epochs 20`
+   (sonra nnue.rs KING_BUCKETS=true, SPRT).
    ❌ Stockfish puanlarıyla yeniden etiketleme: kullanıcı istemedi (motor kendi kendine öğrensin).
 10. Sırada: kovalar 106M+ veriyle (train.py --buckets --bucket-lr/--bucket-wd), çıkış kovaları;
    arama: hata avı, correction history, continuation history (B grubu dikkatle yeniden), 50 hamle ölçeklemesi, SPSA
