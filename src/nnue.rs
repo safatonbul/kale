@@ -16,7 +16,8 @@
 //! işlemcide ondalıklı sayılardan daha hızlı ve SIMD ile 16'şar 16'şar yapılabilir.
 
 use crate::board::Board;
-use crate::types::Color;
+use crate::types::{Color, PieceType};
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
 pub const HIDDEN: usize = 256;
@@ -118,8 +119,9 @@ fn feature(perspective: Color, view: View, color: Color, kind: usize, square: us
 /// İlk katmanın çıktısı, iki bakış açısı için: [0] beyazın, [1] siyahın gözünden.
 pub type Accumulator = [[i16; HIDDEN]; 2];
 
-/// Tek bir bakış açısının accumulator'ını sıfırdan kurar.
-fn refresh_side(net: &Network, board: &Board, perspective: Color) -> [i16; HIDDEN] {
+/// Tek bir bakış açısının accumulator'ını sıfırdan kurar (önbelleksiz, tüm taşlar).
+/// Önbelleğin doğruluğunu sınayan testler için de referans.
+fn refresh_side_full(net: &Network, board: &Board, perspective: Color) -> [i16; HIDDEN] {
     let v = view(board, perspective);
     let mut values = net.ft_bias;
     for square in board.occupied() {
@@ -129,6 +131,66 @@ fn refresh_side(net: &Network, board: &Board, perspective: Color) -> [i16; HIDDE
         }
     }
     values
+}
+
+/// "Finny table": şah kovası değişince accumulator'ı sıfırdan kurmanın (32 satır
+/// toplamak) ucuz yolu. Her (bakış açısı, kova, ayna) için en son kurulan
+/// accumulator ve o anki taş dizilişi saklanır. Aynı kovaya tekrar dönüldüğünde
+/// sadece o zamandan beri değişen taşlar (tipik olarak 2-6) eklenip çıkarılır.
+/// Sonuç sıfırdan kurmayla birebir aynıdır (tam sayı toplama sırası önemsiz).
+/// Her iş parçacığının kendi tablosu var (thread_local): kilit gerekmez.
+#[derive(Clone)]
+struct FinnyEntry {
+    acc: [i16; HIDDEN],
+    /// [renk][tür] -> o renkteki o türden taşların bitboard'u
+    pieces: [[u64; 6]; 2],
+}
+
+/// 2 bakış açısı x kovalar x 2 ayna yönü.
+const FINNY_ENTRIES: usize = 2 * NUM_BUCKETS * 2;
+
+thread_local! {
+    static FINNY: RefCell<Vec<FinnyEntry>> = const { RefCell::new(Vec::new()) };
+}
+
+fn refresh_side(net: &Network, board: &Board, perspective: Color) -> [i16; HIDDEN] {
+    if !KING_BUCKETS {
+        // Kovasız ağda görünüş hiç değişmez, sıfırdan kurma sadece kökte olur.
+        return refresh_side_full(net, board, perspective);
+    }
+    let v = view(board, perspective);
+    let slot = (perspective.index() * NUM_BUCKETS + v.bucket) * 2 + (v.mirror != 0) as usize;
+    FINNY.with(|cell| {
+        let mut table = cell.borrow_mut();
+        if table.is_empty() {
+            // Başlangıç: boş tahta (sadece bias), hiç taş yok.
+            *table = vec![FinnyEntry { acc: net.ft_bias, pieces: [[0; 6]; 2] }; FINNY_ENTRIES];
+        }
+        let entry = &mut table[slot];
+        for color in Color::ALL {
+            let color_bb = board.color_bb(color).0;
+            for kind in PieceType::ALL {
+                let k = kind.index();
+                let now = color_bb & board.pieces(kind).0;
+                let old = entry.pieces[color.index()][k];
+                let (mut add, mut sub) = (now & !old, old & !now);
+                while add != 0 {
+                    let sq = add.trailing_zeros() as usize;
+                    add &= add - 1;
+                    let row = &net.ft_weights[feature(perspective, v, color, k, sq)];
+                    entry.acc.iter_mut().zip(row).for_each(|(a, &w)| *a += w);
+                }
+                while sub != 0 {
+                    let sq = sub.trailing_zeros() as usize;
+                    sub &= sub - 1;
+                    let row = &net.ft_weights[feature(perspective, v, color, k, sq)];
+                    entry.acc.iter_mut().zip(row).for_each(|(a, &w)| *a -= w);
+                }
+                entry.pieces[color.index()][k] = now;
+            }
+        }
+        entry.acc
+    })
 }
 
 /// Tahtadaki her taşın katkısını toplayarak accumulator'ı sıfırdan kurar.
@@ -299,6 +361,40 @@ mod tests {
         let original = Board::from_fen("r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1").unwrap();
         let mirrored = Board::from_fen("r2q1rk1/pP1p2pp/Q4n2/bbp1p3/Np6/1B3NBn/pPPP1PPP/R3K2R b KQ - 0 1").unwrap();
         assert_eq!(evaluate(&original), evaluate(&mirrored));
+    }
+
+    #[test]
+    fn finny_cache_matches_full_refresh() {
+        // Rastgele oyunlarda (şahlar sık yürür, kovalar sık değişir) önbellekli kurma
+        // her adımda önbelleksiz, sıfırdan kurmayla birebir aynı olmalı.
+        crate::init();
+        let net = network();
+        let mut rng = crate::rng::Rng::new(12345);
+        for _ in 0..200 {
+            let mut board = Board::startpos();
+            for _ in 0..120 {
+                let moves = crate::movegen::legal_moves(&board);
+                if moves.is_empty() {
+                    break;
+                }
+                // Şah hamlelerini tercih et: kova/ayna değişimleri sık olsun.
+                let king_moves: Vec<_> = moves
+                    .iter()
+                    .copied()
+                    .filter(|m| board.piece_at(m.from()).is_some_and(|p| p.kind == crate::types::PieceType::King))
+                    .collect();
+                let pool = if !king_moves.is_empty() && rng.next_u64() % 2 == 0 { &king_moves[..] } else { &moves[..] };
+                board = board.make_move(pool[(rng.next_u64() % pool.len() as u64) as usize]);
+                for perspective in Color::ALL {
+                    assert_eq!(
+                        refresh_side(net, &board, perspective),
+                        refresh_side_full(net, &board, perspective),
+                        "{}",
+                        board.to_fen()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
